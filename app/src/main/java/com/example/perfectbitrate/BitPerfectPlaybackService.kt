@@ -1262,31 +1262,62 @@ class BitPerfectPlaybackService : Service() {
         }
     }
 
-    fun resetBuffer(reason: String = "unknown") {
+    // ★ drainQueue = true は「状態リセットだけ行い、キューと AudioTrack の
+    //   未再生分は捨てずに再生し切る」変種。曲の自動遷移時のページ由来
+    //   flush 専用（呼び分けは MainActivity.onFlush）: 自動遷移では供給が
+    //   実時間で続くため、キューに残った現行曲の尻尾はそのまま流し切って
+    //   よく、後から届く新曲のチャンクがキューの後ろに自然に繋がる。
+    //   捨てると尻尾（定常時でプリロール分 ≒1.7 秒）が欠けて「曲の最後で
+    //   音が飛ぶ」ように聞こえる。ユーザー操作のスキップ／シークでは
+    //   従来どおり drainQueue = false で即カットすること。
+    //   ドレイン時に触らないものの根拠:
+    //   - pcmQueue.clear() / audioTrack.flush(): 未再生分の破棄そのもの。
+    //   - isBuffering の再セット: 消費を止めてプリロール再充填を待つと
+    //     継ぎ目に無音が入る。キューは残っているので消費は継続できる。
+    //   - totalWrittenFrames = 0 / resetSpectrumTimeline(): 表示時刻軸は
+    //     「トラックが flush されヘッドが跳んだ」ことを前提に基点を
+    //     合わせ直す処理。flush しない以上、書込み・処理の両累積と
+    //     ヘッド基点は連続したままにするのが正しい。
+    //   - ピークメーターのリセット: 音が流れ続ける以上、表示も追随させる。
+    //   逆に nativeResetUpsampler はドレイン時も行う: 処理は pushPcm 側で
+    //   完了済みでキュー内は処理済み音声のため、リセットが届くのは
+    //   これから処理される新曲のチャンクだけであり、新曲を素の状態から
+    //   処理し始める従来の性質を保てる。
+    fun resetBuffer(reason: String = "unknown", drainQueue: Boolean = false) {
         // ★ フラッシュはユーザーの明示操作（シーク・曲送り）か復旧
         //   操作のどちらかであり、その意思表示がある以上、過去の
         //   一過性失敗による構成失敗ラッチで無音のままにはしない。
         clearStreamInitLatch("resetBuffer:$reason")
         bufferFlushCount.incrementAndGet()
         if (reason == "page") bufferFlushPageCount.incrementAndGet()
-        Log.i("BitPerfect", "★ Buffer flush (reason=$reason) total=${bufferFlushCount.get()}")
-        isBuffering.set(true)
+        Log.i(
+            "BitPerfect",
+            "★ Buffer flush (reason=$reason${if (drainQueue) ", drain" else ""}) " +
+                "total=${bufferFlushCount.get()}"
+        )
+        if (!drainQueue) {
+            isBuffering.set(true)
+        }
         // ★ 高速プリロールのアームは Local 由来のフラッシュだけ。
         //   YT 由来（ページ/モード切替）では解除して持ち越さない。
         if (reason == "local") localFastPrerollArmed = true
         if (reason == "page" || reason == "mode") localFastPrerollArmed = false
-        pcmQueue.clear()
-        audioLock.lock()
-        try {
-            audioTrack?.flush()
-        } catch (e: Exception) {}
-        finally {
-            audioLock.unlock()
+        if (!drainQueue) {
+            pcmQueue.clear()
+            audioLock.lock()
+            try {
+                audioTrack?.flush()
+            } catch (e: Exception) {}
+            finally {
+                audioLock.unlock()
+            }
         }
         NativeAudioEngine.nativeResetUpsampler()
-        totalWrittenFrames = 0L
-        resetSpectrumTimeline()
-        onPeakListener?.invoke(-60f, -60f, 0, 0, 0)
+        if (!drainQueue) {
+            totalWrittenFrames = 0L
+            resetSpectrumTimeline()
+            onPeakListener?.invoke(-60f, -60f, 0, 0, 0)
+        }
     }
 
     // ★ pushPcm の処理直後に呼ばれる。このチャンクのバンドレベル
