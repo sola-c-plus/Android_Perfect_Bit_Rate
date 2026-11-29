@@ -360,6 +360,22 @@ class MainActivity : AppCompatActivity() {
     private var lastProgressDurationMs = 0L          // 前回 progress の曲長（曲切替の検知用）
     private var lastPositionAdvanceTime = 0L         // 位置が最後に前進した時刻（0 = 未観測）
 
+    // ★ 位置停滞検知の読み込み／開始直後ガード（#93 の誤発火対策）: YT Music は
+    //   play() 直後から paused=false（再生中表示）になるが、メディアデータが
+    //   届くまで currentTime が 0 のまま凍結する。ポーズ中向けのガードだけでは
+    //   この「再生表示のまま位置凍結」の読み込み局面を素通りし、曲開始のたびに
+    //   停滞と誤判定して復旧ラダー（reload まで）を回してしまう。対策として、
+    //   読み込み中はポーズ中と同じく基準をリフレッシュして検知対象から外し、
+    //   追跡リセット直後は位置が初めて前進するまで（最大でグレース期間）
+    //   停滞判定を出さない。
+    private val POSITION_STALL_GRACE_MS = 10000L     // 追跡リセット直後の判定猶予（初回前進で早期終了）
+    private val MEDIA_READY_STATE_MIN = 3            // readyState がこれ以上ならデータあり（HAVE_FUTURE_DATA）
+    private val MEDIA_STALL_EVENT_RECENT_MS = 5000L  // waiting / stalled を「直近」とみなす窓
+    private var positionTrackingResetTime = 0L       // 位置追跡が最後にリセットされた時刻（グレース判定用）
+    private var positionAdvancedSinceReset = false   // リセット後に位置が一度でも前進したか
+    private var lastPositionValueChangeTime = 0L     // 位置の値が最後に変化した時刻（見送りログの素条件用）
+    private var positionStallSuppressionLogged = false // 見送りログを現在の凍結エピソードで出したか
+
     // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
     //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
     //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
@@ -643,11 +659,33 @@ class MainActivity : AppCompatActivity() {
     //   追跡し直す（シークや次曲を停滞と誤検知しないため）。要素が再生中を
     //   報告しているときに位置が epsilon 以上前進したら「最後に前進した
     //   時刻」を更新する。
+    //   読み込み中（isMediaLoadingForPosition）もポーズ中と同じ扱いで起点を
+    //   追従させる: 再生表示のままデータ到着待ちで位置が凍結する局面を
+    //   停滞と数えないため（#93 の誤発火対策）。構造的リセット（ポーズ／
+    //   曲切替／巻き戻し）の際はグレースの起点も記録し直し、リセット後に
+    //   位置が一度でも前進したらグレースはそこで終わる。
     private fun noteProgressPosition(currentMs: Long, durationMs: Long, isPlaying: Boolean, now: Long) {
+        if (currentMs != lastProgressPositionMs) {
+            // 位置の値そのものが動いた時刻（ゲート無しの素の凍結時間を測る）。
+            // 見送りログ（notePositionStallSuppression）の判定にだけ使う。
+            lastPositionValueChangeTime = now
+            positionStallSuppressionLogged = false
+        }
         if (!isPlaying ||
             durationMs != lastProgressDurationMs ||
             currentMs < lastProgressPositionMs - POSITION_ADVANCE_EPSILON_MS
         ) {
+            positionTrackingResetTime = now
+            positionAdvancedSinceReset = false
+            lastProgressPositionMs = currentMs
+            lastProgressDurationMs = durationMs
+            lastPositionAdvanceTime = now
+            return
+        }
+        if (isMediaLoadingForPosition()) {
+            // 読み込み中: ポーズ中と同じく起点だけ追従させ、停滞の時計を
+            // 進めない。グレースの起点は構造的リセット側で管理するため、
+            // ここでは触らない（読み込みが長引いてもグレースは伸びない）。
             lastProgressPositionMs = currentMs
             lastProgressDurationMs = durationMs
             lastPositionAdvanceTime = now
@@ -657,14 +695,57 @@ class MainActivity : AppCompatActivity() {
         if (currentMs - lastProgressPositionMs >= POSITION_ADVANCE_EPSILON_MS) {
             lastProgressPositionMs = currentMs
             lastPositionAdvanceTime = now
+            positionAdvancedSinceReset = true
         }
     }
 
+    // ★ メディアが読み込み中か（位置停滞検知の対象から外す局面か）。
+    //   診断値（onProgressDiag）は progress 本体の直後に同じメッセージから
+    //   届くため、ここで見るのは前周期（最大で約1秒前）の値になる。読み込みは
+    //   秒単位で続くため、この遅れは判定に影響しない。
+    //   - readyState が HAVE_FUTURE_DATA(3) 未満: 再生を続けるデータがまだ
+    //     無い（未観測の -1 は「読み込み中とは言えない」として数えない）
+    //   - waiting / stalled イベントが直近: データ不足で止まった直後
+    private fun isMediaLoadingForPosition(): Boolean {
+        if (lastMediaReadyState in 0 until MEDIA_READY_STATE_MIN) return true
+        if (lastMediaStallAgoMs in 0..MEDIA_STALL_EVENT_RECENT_MS) return true
+        return false
+    }
+
     // ★ 位置が停滞しているか: 要素は再生中を報告しているのに、位置が
-    //   POSITION_STALL_THRESHOLD_MS の間前進していない状態。
+    //   POSITION_STALL_THRESHOLD_MS の間前進していない状態。ただし追跡
+    //   リセット直後は、位置が初めて前進するか POSITION_STALL_GRACE_MS が
+    //   過ぎるまで判定を出さない（曲開始直後の誤発火対策。読み込み中の
+    //   凍結は noteProgressPosition 側で起点が追従するため、そもそも
+    //   こちらの時計が進まない）。
     private fun isPositionStalled(now: Long): Boolean =
         isPlayingState && currentDuration > 0L && lastPositionAdvanceTime != 0L &&
+            (positionAdvancedSinceReset ||
+                now - positionTrackingResetTime >= POSITION_STALL_GRACE_MS) &&
             now - lastPositionAdvanceTime >= POSITION_STALL_THRESHOLD_MS
+
+    // ★ 位置停滞の見送りログ: 素の条件（再生中・位置の値が閾値以上凍結）なら
+    //   停滞判定が出ていたのに、読み込み中／開始直後グレースのゲートで抑止
+    //   された場合に、凍結エピソードごとに1回だけ記録する。次回の実機
+    //   logcat で「誤発火していた局面が見送られている」ことを確認できる
+    //   ようにするため（抑止理由も併記する）。
+    private fun notePositionStallSuppression(now: Long) {
+        if (positionStallSuppressionLogged) return
+        if (!isPlayingState || currentDuration <= 0L || lastPositionValueChangeTime == 0L) return
+        val frozenMs = now - lastPositionValueChangeTime
+        if (frozenMs < POSITION_STALL_THRESHOLD_MS) return
+        positionStallSuppressionLogged = true
+        val reason = when {
+            isMediaLoadingForPosition() -> "media loading"
+            !positionAdvancedSinceReset -> "post-reset grace"
+            else -> "gate"
+        }
+        Log.i(
+            "MainActivity",
+            "★ Position stall suppressed ($reason), pos=${currentPosition}ms/${currentDuration}ms, " +
+                "frozen for ${frozenMs}ms [${mediaDiagSummary()}]"
+        )
+    }
 
     // ★ 診断サマリ（ストール検知ログに付ける）: 原因A（AudioContext の
     //   サスペンド等）か原因B（readyState 低下 / waiting・stalled 発火）かを
@@ -685,6 +766,8 @@ class MainActivity : AppCompatActivity() {
     //   検知は2系統ある: (1) PCM 途絶（従来）、(2) 位置停滞（noteProgressPosition /
     //   isPositionStalled）。(2) は PCM が流れ続ける型（無音 PCM / メディア
     //   データ滞留）を捕捉するためのもので、発火後は同じ段階復旧に合流する。
+    //   (2) には読み込み中／追跡リセット直後のゲートがあり、曲開始直後の
+    //   位置凍結では発火しない（ゲートで見送った場合は見送りログが残る）。
     private fun checkPlaybackStall(now: Long) {
         if (currentPlaybackMode != PlaybackMode.YT_MUSIC) {
             // ★ Local モードでは Gecko 向け復旧段は動かさない（仕様書 §3.3）。
@@ -706,6 +789,7 @@ class MainActivity : AppCompatActivity() {
         val pcmGap = if (lastPcmTime == 0L) 0L else now - lastPcmTime
         val pcmStalled = lastPcmTime != 0L && pcmGap > STALL_THRESHOLD_MS
         val positionStalled = isPositionStalled(now)
+        if (!positionStalled) notePositionStallSuppression(now)
         if (!pcmStalled && !positionStalled) {
             resetStallEpisode()
             return
