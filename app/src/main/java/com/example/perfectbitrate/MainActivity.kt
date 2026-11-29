@@ -376,6 +376,19 @@ class MainActivity : AppCompatActivity() {
     private var lastPositionValueChangeTime = 0L     // 位置の値が最後に変化した時刻（見送りログの素条件用）
     private var positionStallSuppressionLogged = false // 見送りログを現在の凍結エピソードで出したか
 
+    // ★ データ枯渇中の reload 遅延: 再生が進んだ後の凍結には「要素が waiting
+    //   になり readyState が落ち、networkState=LOADING のまま」というデータ
+    //   枯渇型がある（実機 logcat で確認: 44 秒まで正常再生 → waiting →
+    //   readyState 2 / networkState 2 で位置凍結、PCM は流れていた）。これは
+    //   本物の凍結なので検知自体は従来どおり出すが、枯渇はネットワーク回復で
+    //   自己復旧し得る一方、reload は枯渇を直さず、reload 後のキャプチャ
+    //   死亡（別件で実証済み）まで引き込む。そこで枯渇中は resume_audio /
+    //   play の穏当な段まで進めて reload 段だけを大幅に遅らせ、枯渇が
+    //   STARVATION_RELOAD_DELAY_MS を超えて長引いた場合に限って reload する。
+    private val STARVATION_RELOAD_DELAY_MS = 120000L // データ枯渇中、エピソード開始から reload を遅らせる時間
+    private val MEDIA_NETWORK_STATE_LOADING = 2      // networkState: LOADING（データ取得中）
+    private var starvationReloadDeferLogged = false  // reload 見送りログを現在のエピソードで出したか
+
     // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
     //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
     //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
@@ -661,7 +674,11 @@ class MainActivity : AppCompatActivity() {
     //   時刻」を更新する。
     //   読み込み中（isMediaLoadingForPosition）もポーズ中と同じ扱いで起点を
     //   追従させる: 再生表示のままデータ到着待ちで位置が凍結する局面を
-    //   停滞と数えないため（#93 の誤発火対策）。構造的リセット（ポーズ／
+    //   停滞と数えないため（#93 の誤発火対策）。ただしこの読み込み扱いは
+    //   「リセット後の初回前進まで」に限る。再生が進んだ後の読み込み低下
+    //   （データ枯渇による本物の凍結）まで見送ると本物を取りこぼすため、
+    //   前進実績がある凍結は従来どおり検知に回し、ラダー側の reload 遅延
+    //   （STARVATION_RELOAD_DELAY_MS）で対処する。構造的リセット（ポーズ／
     //   曲切替／巻き戻し）の際はグレースの起点も記録し直し、リセット後に
     //   位置が一度でも前進したらグレースはそこで終わる。
     private fun noteProgressPosition(currentMs: Long, durationMs: Long, isPlaying: Boolean, now: Long) {
@@ -682,10 +699,11 @@ class MainActivity : AppCompatActivity() {
             lastPositionAdvanceTime = now
             return
         }
-        if (isMediaLoadingForPosition()) {
-            // 読み込み中: ポーズ中と同じく起点だけ追従させ、停滞の時計を
-            // 進めない。グレースの起点は構造的リセット側で管理するため、
-            // ここでは触らない（読み込みが長引いてもグレースは伸びない）。
+        if (!positionAdvancedSinceReset && isMediaLoadingForPosition()) {
+            // 読み込み中（初回前進まで）: ポーズ中と同じく起点だけ追従
+            // させ、停滞の時計を進めない。グレースの起点は構造的リセット
+            // 側で管理するため、ここでは触らない（読み込みが長引いても
+            // グレースは伸びない）。
             lastProgressPositionMs = currentMs
             lastProgressDurationMs = durationMs
             lastPositionAdvanceTime = now
@@ -711,6 +729,18 @@ class MainActivity : AppCompatActivity() {
         if (lastMediaStallAgoMs in 0..MEDIA_STALL_EVENT_RECENT_MS) return true
         return false
     }
+
+    // ★ メディアがデータ枯渇中か: 要素がデータ待ち（readyState 不足／
+    //   waiting・stalled 直後）で、ネットワークがなお取得を試みている
+    //   （networkState = LOADING）状態。取得自体を諦めた状態（IDLE /
+    //   NO_SOURCE）や、データが足りているのに位置だけ凍結する状態
+    //   （readyState が高いまま）は枯渇とはみなさない。checkPlaybackStall の
+    //   reload 遅延判定に使う（診断値の鮮度については
+    //   isMediaLoadingForPosition のコメント参照）。
+    private fun isMediaStarving(): Boolean =
+        lastMediaNetworkState == MEDIA_NETWORK_STATE_LOADING &&
+            (lastMediaReadyState in 0 until MEDIA_READY_STATE_MIN ||
+                lastMediaStallAgoMs in 0..MEDIA_STALL_EVENT_RECENT_MS)
 
     // ★ 位置が停滞しているか: 要素は再生中を報告しているのに、位置が
     //   POSITION_STALL_THRESHOLD_MS の間前進していない状態。ただし追跡
@@ -768,6 +798,9 @@ class MainActivity : AppCompatActivity() {
     //   データ滞留）を捕捉するためのもので、発火後は同じ段階復旧に合流する。
     //   (2) には読み込み中／追跡リセット直後のゲートがあり、曲開始直後の
     //   位置凍結では発火しない（ゲートで見送った場合は見送りログが残る）。
+    //   また、データ枯渇中（isMediaStarving）のエピソードでは reload 段への
+    //   進行だけを STARVATION_RELOAD_DELAY_MS まで遅らせる（検知と
+    //   resume_audio / play の段は通常どおり進む）。
     private fun checkPlaybackStall(now: Long) {
         if (currentPlaybackMode != PlaybackMode.YT_MUSIC) {
             // ★ Local モードでは Gecko 向け復旧段は動かさない（仕様書 §3.3）。
@@ -814,14 +847,30 @@ class MainActivity : AppCompatActivity() {
                     geckoController.sendCommand("play")
                 }
                 2 -> {
-                    stallRecoveryStep = 3
-                    stallStep3Since = now
-                    if (now - lastWatchdogReloadTime >= WATCHDOG_RELOAD_COOLDOWN_MS) {
-                        lastWatchdogReloadTime = now
-                        Log.w("MainActivity", "★ PCM stall persists, reloading page")
-                        geckoController.reload()
+                    if (isMediaStarving() &&
+                        now - stallEpisodeStartTime < STARVATION_RELOAD_DELAY_MS
+                    ) {
+                        // ★ データ枯渇中は reload を見送り、この段に留まる
+                        //   （次のステップ間隔で再判定する）。枯渇はネット
+                        //   ワーク回復で自己復旧し得て、reload では直らない
+                        //   うえ、reload 後のキャプチャ死亡（別件）を引き
+                        //   込むため。枯渇がエピソード開始から
+                        //   STARVATION_RELOAD_DELAY_MS を超えて続いた場合に
+                        //   限り、下の通常手順で reload へ進む。
+                        if (!starvationReloadDeferLogged) {
+                            starvationReloadDeferLogged = true
+                            Log.w("MainActivity", "★ Reload deferred (media starving), waiting for data [${mediaDiagSummary()}]")
+                        }
                     } else {
-                        Log.w("MainActivity", "★ PCM stall persists, reload skipped (cooldown)")
+                        stallRecoveryStep = 3
+                        stallStep3Since = now
+                        if (now - lastWatchdogReloadTime >= WATCHDOG_RELOAD_COOLDOWN_MS) {
+                            lastWatchdogReloadTime = now
+                            Log.w("MainActivity", "★ PCM stall persists, reloading page")
+                            geckoController.reload()
+                        } else {
+                            Log.w("MainActivity", "★ PCM stall persists, reload skipped (cooldown)")
+                        }
                     }
                 }
                 3 -> trySessionRecreate(now)
@@ -849,6 +898,7 @@ class MainActivity : AppCompatActivity() {
         stallEpisodeStartTime = 0L
         lastStallLongRetryTime = 0L
         sessionRecreateDoneInEpisode = false
+        starvationReloadDeferLogged = false
     }
 
     // ★ オーディオフォーカス回復（AUDIOFOCUS_GAIN）時の再開。Service 側で
