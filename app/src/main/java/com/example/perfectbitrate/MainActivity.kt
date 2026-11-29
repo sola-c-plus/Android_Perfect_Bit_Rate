@@ -348,6 +348,18 @@ class MainActivity : AppCompatActivity() {
     private var stallEpisodeStartTime = 0L             // 現在のエピソードの開始時刻（ステップ 0→1 で記録）
     private var lastStallLongRetryTime = 0L            // 最後に低頻度リトライを送った時刻
 
+    // ★ 位置停滞の検知（progress ベース）: PCM が流れ続けていても再生位置が
+    //   進まない型のストール（無音 PCM 型 / メディアデータ滞留型）は、PCM 途絶
+    //   ベースの検知では捕捉できない。progress（1秒周期）の位置を追跡し、
+    //   要素が再生中（playing=true）を報告しているのに位置が
+    //   POSITION_STALL_THRESHOLD_MS の間 POSITION_ADVANCE_EPSILON_MS 以上
+    //   前進しなければ停滞とみなし、既存の段階復旧へ合流させる。
+    private val POSITION_STALL_THRESHOLD_MS = 4000L  // 位置がこの時間進まなければ停滞とみなす
+    private val POSITION_ADVANCE_EPSILON_MS = 250L   // これ未満の前進は誤差として無視する
+    private var lastProgressPositionMs = -1L         // 前回 progress の位置（-1 = 未観測）
+    private var lastProgressDurationMs = 0L          // 前回 progress の曲長（曲切替の検知用）
+    private var lastPositionAdvanceTime = 0L         // 位置が最後に前進した時刻（0 = 未観測）
+
     // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
     //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
     //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
@@ -362,6 +374,17 @@ class MainActivity : AppCompatActivity() {
     private var lastSessionRecreateTime = 0L           // 最後にセッション再生成を実施した時刻（クールダウン判定）
     private var sessionRecreatePendingTime = 0L        // 再生成を実施し復帰フォローアップ中の時刻（0=フォローアップなし）
     private var lastPageSignalTime = 0L                // content.js から通知が最後に届いた時刻（ページ生存判定用）
+
+    // ★ ページ側メディア診断（progress 通知の診断情報）: 位置停滞がページ
+    //   都合のポーズ / AudioContext サスペンド（原因A）か、メディアデータの
+    //   滞留（原因B）かを logcat で切り分けるために保持する。onProgressDiag
+    //   で更新され、変化時のログとストール検知ログでのみ使う（表示には使わない）。
+    private var lastAudioCtxState = "unknown"          // AudioContext.state（"none" = 未生成）
+    private var lastMediaReadyState = -1               // video.readyState（-1 = 未観測）
+    private var lastMediaNetworkState = -1             // video.networkState（-1 = 未観測）
+    private var lastMediaStallEvent = ""               // 直近の滞留イベント（waiting / stalled、"" = なし）
+    private var lastMediaStallAgoMs = -1L              // そのイベントからの経過 ms（-1 = なし）
+    private var lastMediaDiagSummary = ""              // 変化時ログの重複抑制用
 
     // ★ ユーザーの再生意思: ウォッチドッグ全体の発火条件はこちらを主軸にする。
     //   isPlayingState はページ要素の paused で毎秒上書きされ、Gecko 側都合の
@@ -613,6 +636,44 @@ class MainActivity : AppCompatActivity() {
         return if (isPlayingState && isPcmFlowing()) "pause" else "play"
     }
 
+    // ★ progress の位置追跡（onProgress から呼ばれる、YT モードのみ）。
+    //   ポーズ中は位置が進まなくて当然なので計測対象から外し、起点を現在位置に
+    //   追従させる（再開直後に「停滞」と誤検知しないため）。曲が変わった
+    //   （曲長の変化）か位置が巻き戻ったら、その位置を新たな起点として
+    //   追跡し直す（シークや次曲を停滞と誤検知しないため）。要素が再生中を
+    //   報告しているときに位置が epsilon 以上前進したら「最後に前進した
+    //   時刻」を更新する。
+    private fun noteProgressPosition(currentMs: Long, durationMs: Long, isPlaying: Boolean, now: Long) {
+        if (!isPlaying ||
+            durationMs != lastProgressDurationMs ||
+            currentMs < lastProgressPositionMs - POSITION_ADVANCE_EPSILON_MS
+        ) {
+            lastProgressPositionMs = currentMs
+            lastProgressDurationMs = durationMs
+            lastPositionAdvanceTime = now
+            return
+        }
+        lastProgressDurationMs = durationMs
+        if (currentMs - lastProgressPositionMs >= POSITION_ADVANCE_EPSILON_MS) {
+            lastProgressPositionMs = currentMs
+            lastPositionAdvanceTime = now
+        }
+    }
+
+    // ★ 位置が停滞しているか: 要素は再生中を報告しているのに、位置が
+    //   POSITION_STALL_THRESHOLD_MS の間前進していない状態。
+    private fun isPositionStalled(now: Long): Boolean =
+        isPlayingState && currentDuration > 0L && lastPositionAdvanceTime != 0L &&
+            now - lastPositionAdvanceTime >= POSITION_STALL_THRESHOLD_MS
+
+    // ★ 診断サマリ（ストール検知ログに付ける）: 原因A（AudioContext の
+    //   サスペンド等）か原因B（readyState 低下 / waiting・stalled 発火）かを
+    //   1 行で読めるようにする。
+    private fun mediaDiagSummary(): String =
+        "audioCtx=$lastAudioCtxState readyState=$lastMediaReadyState " +
+            "networkState=$lastMediaNetworkState " +
+            "stallEvent=${lastMediaStallEvent.ifEmpty { "-" }}(${lastMediaStallAgoMs}ms ago)"
+
     // ★ PCM ストール・ウォッチドッグ: ユーザーが再生を望んでいるのに PCM が途絶
     //   していたら、resume_audio → play → ページ reload → GeckoSession 再生成の
     //   順に段階的に復旧を試みる。ゲートは「再生意思（userWantsPlayback）があり、
@@ -621,6 +682,9 @@ class MainActivity : AppCompatActivity() {
     //   絶対に発火しない。
     //   PCM が復帰するか再生意思がなくなればエピソードはリセットされ、reload は
     //   60 秒に 1 回まで、セッション再生成は 5 分に 1 回までしか行わない。
+    //   検知は2系統ある: (1) PCM 途絶（従来）、(2) 位置停滞（noteProgressPosition /
+    //   isPositionStalled）。(2) は PCM が流れ続ける型（無音 PCM / メディア
+    //   データ滞留）を捕捉するためのもので、発火後は同じ段階復旧に合流する。
     private fun checkPlaybackStall(now: Long) {
         if (currentPlaybackMode != PlaybackMode.YT_MUSIC) {
             // ★ Local モードでは Gecko 向け復旧段は動かさない（仕様書 §3.3）。
@@ -635,28 +699,34 @@ class MainActivity : AppCompatActivity() {
             resetStallEpisode()
             return
         }
-        if (!userWantsPlayback || lastPcmTime == 0L) {
+        if (!userWantsPlayback) {
             resetStallEpisode()
             return
         }
-        val pcmGap = now - lastPcmTime
-        if (pcmGap <= STALL_THRESHOLD_MS) {
+        val pcmGap = if (lastPcmTime == 0L) 0L else now - lastPcmTime
+        val pcmStalled = lastPcmTime != 0L && pcmGap > STALL_THRESHOLD_MS
+        val positionStalled = isPositionStalled(now)
+        if (!pcmStalled && !positionStalled) {
             resetStallEpisode()
             return
         }
-        // 再生中なのに PCM が途絶している（ページ側ストールの疑い）→ 段階的に復旧を試みる
+        // ストール検知（ページ側ストールの疑い）→ 段階的に復旧を試みる
         if (stallRecoveryStep == 0) {
             stallRecoveryStep = 1
             stallEpisodeStartTime = now
             lastStallActionTime = now
-            Log.w("MainActivity", "★ PCM stall detected (${pcmGap}ms), sending resume_audio")
+            if (pcmStalled) {
+                Log.w("MainActivity", "★ PCM stall detected (${pcmGap}ms), sending resume_audio [${mediaDiagSummary()}]")
+            } else {
+                Log.w("MainActivity", "★ Position stall detected (pos=${currentPosition}ms/${currentDuration}ms, no advance for ${now - lastPositionAdvanceTime}ms, pcmGap=${pcmGap}ms), sending resume_audio [${mediaDiagSummary()}]")
+            }
             geckoController.sendCommand("resume_audio")
         } else if (now - lastStallActionTime >= STALL_STEP_INTERVAL_MS) {
             lastStallActionTime = now
             when (stallRecoveryStep) {
                 1 -> {
                     stallRecoveryStep = 2
-                    Log.w("MainActivity", "★ PCM stall persists, sending play")
+                    Log.w("MainActivity", "★ PCM stall persists, sending play [${mediaDiagSummary()}]")
                     geckoController.sendCommand("play")
                 }
                 2 -> {
@@ -3540,8 +3610,37 @@ class MainActivity : AppCompatActivity() {
                     currentPosition = currentMs
                     currentDuration = durationMs
                     isPlayingState = isPlaying
+                    noteProgressPosition(currentMs, durationMs, isPlaying, System.currentTimeMillis())
                     playbackService?.updateProgress(currentMs, durationMs, isPlaying)
                     updateDialogPlayerUi()
+                }
+                override fun onProgressDiag(
+                    audioCtxState: String,
+                    readyState: Int,
+                    networkState: Int,
+                    mediaStallEvent: String,
+                    mediaStallAgoMs: Long
+                ) {
+                    // ★ ページ側メディア診断の記録（位置停滞の原因切り分け用）。
+                    //   表示には使わず、変化時のログとストール検知ログでのみ使う。
+                    //   Local モード中も保持ページから届くが、参照するのは
+                    //   YT モードのウォッチドッグだけなのでモードで弾かない
+                    //   （lastPageSignalTime と同じ扱い）。
+                    lastAudioCtxState = audioCtxState
+                    lastMediaReadyState = readyState
+                    lastMediaNetworkState = networkState
+                    lastMediaStallEvent = mediaStallEvent
+                    lastMediaStallAgoMs = mediaStallAgoMs
+                    val summary = "$audioCtxState/$readyState/$networkState/$mediaStallEvent"
+                    if (summary != lastMediaDiagSummary) {
+                        lastMediaDiagSummary = summary
+                        Log.i(
+                            "MainActivity",
+                            "★ Media diag changed: audioCtx=$audioCtxState readyState=$readyState " +
+                                "networkState=$networkState " +
+                                "stallEvent=${mediaStallEvent.ifEmpty { "-" }}(${mediaStallAgoMs}ms ago)"
+                        )
+                    }
                 }
                 override fun onState(isPlaying: Boolean) {
                     lastPageSignalTime = System.currentTimeMillis()
