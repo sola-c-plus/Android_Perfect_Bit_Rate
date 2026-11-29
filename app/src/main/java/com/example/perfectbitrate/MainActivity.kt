@@ -434,6 +434,40 @@ class MainActivity : AppCompatActivity() {
     private var lastMediaStallAgoMs = -1L              // そのイベントからの経過 ms（-1 = なし）
     private var lastMediaDiagSummary = ""              // 変化時ログの重複抑制用
 
+    // ★ キャプチャ到着監視（第3の検知系統）: ページは正常に再生していて
+    //   位置も進んでいるのに、キャプチャ（content.js の Web Audio →
+    //   PCM 転送）からだけ音が届かない型のストールを捕捉する。実機で
+    //   「ウォッチドッグの reload でページ再生は再開したが、キャプチャが
+    //   再アタッチされず（新ドキュメントの AudioContext が起動しない等）
+    //   アプリ側は無音のまま」を観測したための系統。
+    //   既存2系統では拾えない理由:
+    //   - 位置停滞検知は位置が進むため発火しない。
+    //   - PCM 途絶検知の lastPcmTime は Service のピーク通知（resetBuffer /
+    //     停止処理からも発火する）でも進む「到着時計」であり、reload 直後に
+    //     ページが送る flush 由来の resetBuffer で時計が進んだ瞬間に
+    //     エピソードがリセットされ、段階復旧の進行が失われてしまう。
+    //   そのためこちらは Gecko の onPcm だけで進む純粋な到着時計
+    //   （lastCapturePcmTime）を別に持ち、「要素が再生中を報告し、位置が
+    //   直近に前進している（＝ページは生きている）」ことを積極条件にして
+    //   判定する。位置が進んでいない場合はページ側バッファリングの疑いが
+    //   濃く、位置停滞検知（#93 の担当領域）に委ねて二重発火しない。
+    //   もう1つの系統が「suspended 署名」: reload 後のページでは
+    //   キャプチャ用 AudioContext が自動再生ポリシーで suspended のまま
+    //   固まることが実機 logcat で確認できている（2026-11-29 21:30 録画:
+    //   reload 直後 audioCtx=suspended / readyState=4 で PCM が一切
+    //   届かない）。audioCtxState == "suspended" かつ readyState >= 3
+    //   （データは揃っている）かつ再生中相当、が一定時間続けば到着時計の
+    //   初期状態に依存せずキャプチャ詰まりと判定できる。readyState が
+    //   低い場合はデータ枯渇側の問題なので署名には含めない。
+    private val CAPTURE_STALL_THRESHOLD_MS = 4000L   // 位置が進んでいるのに PCM がこの時間届かなければキャプチャストール
+    private val CAPTURE_POSITION_RECENCY_MS = 3000L  // 位置の前進がこの時間以内ならページは再生中とみなす
+    private val CAPTURE_SUSPENDED_SIGNATURE_MS = 2000L // suspended 署名がこの時間続けばキャプチャストールと判定（診断値の古さによる瞬間的な誤発火を避ける）
+    private var lastCapturePcmTime = 0L              // Gecko キャプチャの PCM が最後に届いた時刻（0 = 未到着）
+    private var captureSuspendedSince = 0L           // suspended 署名を最初に観測した時刻（0 = 未観測）
+    private var captureStallStep = 0                 // 0=正常, 1=再アタッチ済, 2=resetBuffer+再アタッチ済, 3=reload 済, 4=再生成段到達（以後は低頻度リトライ）
+    private var captureStallSince = 0L               // キャプチャストールのエピソード開始時刻
+    private var lastCaptureActionTime = 0L           // 最後にキャプチャ復旧ステップを実行した時刻
+
     // ★ ユーザーの再生意思: ウォッチドッグ全体の発火条件はこちらを主軸にする。
     //   isPlayingState はページ要素の paused で毎秒上書きされ、Gecko 側都合の
     //   強制ポーズとユーザーのポーズを区別できないため、ゲートには使わない。
@@ -810,6 +844,9 @@ class MainActivity : AppCompatActivity() {
     //   PCM が途絶している」ことなので、メディア要素が paused に倒れる型の
     //   ストールでも全段が届く。逆に、意図的な一時停止中（再生意思なし）は
     //   絶対に発火しない。
+    //   これとは別に (3) キャプチャ到着監視（checkCaptureStall）が、位置が
+    //   進んでいるのにキャプチャから PCM が届かない型を、純粋な到着時計
+    //   （lastCapturePcmTime）で独立に監視し、専用の段階復旧を持つ。
     //   PCM が復帰するか再生意思がなくなればエピソードはリセットされ、reload は
     //   60 秒に 1 回まで、セッション再生成は 5 分に 1 回までしか行わない。
     //   検知は2系統ある: (1) PCM 途絶（従来）、(2) 位置停滞（noteProgressPosition /
@@ -825,6 +862,7 @@ class MainActivity : AppCompatActivity() {
             // ★ Local モードでは Gecko 向け復旧段は動かさない（仕様書 §3.3）。
             //   Local 側のストール検知は LocalPlayer 実装時に追加する。
             resetStallEpisode()
+            resetCaptureStallEpisode()
             return
         }
         if (playbackService?.isAudioFocusInterrupted == true) {
@@ -832,12 +870,18 @@ class MainActivity : AppCompatActivity() {
             //   消費しない。復帰はフォーカス回復側（GAIN → handleAudioFocusGained）が
             //   担う。エピソードは畳んでおき、回復後にまだ止まっていれば新規に始まる。
             resetStallEpisode()
+            resetCaptureStallEpisode()
             return
         }
         if (!userWantsPlayback) {
             resetStallEpisode()
+            resetCaptureStallEpisode()
             return
         }
+        // ★ キャプチャ到着監視（第3系統）。発火条件が「位置が進んでいる」
+        //   ことと表裏のため既存2系統とは棲み分けるが、エピソード管理は
+        //   独立に持ち、こちらは flush 由来の時計汚染を受けない。
+        checkCaptureStall(now)
         val pcmGap = if (lastPcmTime == 0L) 0L else now - lastPcmTime
         val pcmStalled = lastPcmTime != 0L && pcmGap > STALL_THRESHOLD_MS
         val positionStalled = isPositionStalled(now)
@@ -920,6 +964,185 @@ class MainActivity : AppCompatActivity() {
         starvationReloadDeferLogged = false
     }
 
+    private fun resetCaptureStallEpisode() {
+        captureStallStep = 0
+        captureStallSince = 0L
+        lastCaptureActionTime = 0L
+    }
+
+    // ★ suspended 署名（生）: キャプチャ用 AudioContext が suspended の
+    //   まま、メディアデータ自体は揃っている（readyState >= 3）状態。
+    //   AudioContext が suspended では onaudioprocess が発火しないため、
+    //   要素がどれだけ再生しても PCM は構造的に届かない。
+    private fun captureSuspendedSignatureRaw(): Boolean =
+        isPlayingState && currentDuration > 0L &&
+            lastAudioCtxState == "suspended" && lastMediaReadyState >= 3
+
+    // ★ suspended 署名（持続判定）: 診断値は progress 通知（1秒周期）で
+    //   更新されるため、解けた直後の古い "suspended" が最大で約1秒残る。
+    //   1サンプルだけの観測で発火しないよう、署名が
+    //   CAPTURE_SUSPENDED_SIGNATURE_MS 続いた場合だけ有効とする。
+    //   署名が消えたら観測を畳む（この関数は checkCaptureStall 経由で
+    //   周期的に呼ばれる前提）。
+    private fun captureSuspendedSignature(now: Long): Boolean {
+        if (!captureSuspendedSignatureRaw()) {
+            captureSuspendedSince = 0L
+            return false
+        }
+        if (captureSuspendedSince == 0L) captureSuspendedSince = now
+        return now - captureSuspendedSince >= CAPTURE_SUSPENDED_SIGNATURE_MS
+    }
+
+    // ★ 到着ベースのキャプチャストール判定: 再生意思があり（呼び出し側の
+    //   ゲートで保証）、要素が再生中を報告し、再生位置が直近に前進して
+    //   いる（＝ページ側の再生そのものは生きている）のに、Gecko
+    //   キャプチャからの PCM 到着が CAPTURE_STALL_THRESHOLD_MS 途絶
+    //   している状態。
+    //   - 一度も PCM が届いていない（起動直後・未再生）場合は対象外
+    //     （その場合は suspended 署名側が拾う）。
+    //   - 位置が進んでいない場合はページ側バッファリング／要素ストールの
+    //     疑いとして、既存の位置停滞・PCM 途絶検知に委ねる（二重発火防止）。
+    //   - 曲切替・シーク直後は位置が止まるか PCM が再開するかのどちらかに
+    //     なるため、この条件自体がグレースとして働く（無音区間はパケット
+    //     自体は届くので誤検知しない）。
+    private fun isCaptureArrivalStalled(now: Long): Boolean {
+        if (lastCapturePcmTime == 0L) return false
+        if (now - lastCapturePcmTime < CAPTURE_STALL_THRESHOLD_MS) return false
+        if (!isPlayingState) return false
+        if (currentDuration <= 0L) return false
+        if (lastPositionAdvanceTime == 0L) return false
+        if (now - lastPositionAdvanceTime > CAPTURE_POSITION_RECENCY_MS) return false
+        return true
+    }
+
+    // ★ キャプチャストール判定: suspended 署名か到着途絶のどちらか。
+    //   署名側は到着時計の状態（未到着かどうか）に依存しないため、
+    //   reload 直後など PCM が一度も届いていない文脈でも検知できる。
+    private fun isCaptureStalled(now: Long): Boolean =
+        captureSuspendedSignature(now) || isCaptureArrivalStalled(now)
+
+    // ★ キャプチャストールの段階復旧: 再アタッチ（resume_audio は content.js
+    //   側で attachAudioPipeline の再実行と AudioContext の resume を兼ねる）
+    //   → resetBuffer ＋再アタッチ → ページ reload → GeckoSession 再生成の順。
+    //   reload / 再生成のクールダウンは既存ラダーと共有し、二重の reload や
+    //   再生成が短時間に重ならないようにする。再生成後の復帰フォローアップ
+    //   （sessionRecreatePendingTime / checkRecreateFollowUp）も既存のものを
+    //   そのまま使う（play 送信が再アタッチを兼ねる）。
+    //   エピソードは PCM 到着が再開するまで畳まない: 特に reload 後は、
+    //   ページ側の再生再開（位置の前進）だけでは復旧とみなさず、到着監視が
+    //   再検知して次段（再生成）へ進めることがこの系統の主眼。
+    //   suspended 署名で発火した場合も同じラダーに乗せる: resume_audio の
+    //   再送（content.js 側で AudioContext の resume を試みる）で解けな
+    //   ければ、最終的にセッション再生成まで進んで新しい文書・新しい
+    //   AudioContext で立て直す。
+    private fun checkCaptureStall(now: Long) {
+        if (!isCaptureStalled(now)) {
+            if (captureStallStep != 0) {
+                // エピソード終了。PCM 到着が再開していれば「回復」、そうで
+                // なければ署名が解けた／要素が止まった等で条件が外れた
+                // （以後の面倒は既存系統に委ねる）。どちらも診断値つきで
+                // 残し、実機ログで切り分けられるようにする。
+                val pcmGapMs =
+                    if (lastCapturePcmTime == 0L) -1L else now - lastCapturePcmTime
+                if (pcmGapMs >= 0 && pcmGapMs < CAPTURE_STALL_THRESHOLD_MS) {
+                    Log.i(
+                        "MainActivity",
+                        "★ Capture PCM recovered at step $captureStallStep " +
+                            "(episode ${(now - captureStallSince)}ms) [${mediaDiagSummary()}]"
+                    )
+                } else {
+                    Log.i(
+                        "MainActivity",
+                        "★ Capture stall episode closed at step $captureStallStep " +
+                            "without PCM (pcmGap=${if (pcmGapMs < 0) "never" else "${pcmGapMs}ms"}, " +
+                            "episode ${(now - captureStallSince)}ms) [${mediaDiagSummary()}]"
+                    )
+                }
+            }
+            resetCaptureStallEpisode()
+            return
+        }
+        if (captureStallStep == 0) {
+            captureStallStep = 1
+            captureStallSince = now
+            lastCaptureActionTime = now
+            val trigger =
+                if (captureSuspendedSignature(now)) {
+                    "signature audioCtx=suspended readyState=$lastMediaReadyState"
+                } else {
+                    "no PCM arrival"
+                }
+            val pcmText =
+                if (lastCapturePcmTime == 0L) "no PCM yet"
+                else "no PCM for ${now - lastCapturePcmTime}ms"
+            Log.w(
+                "MainActivity",
+                "★ Capture stall detected ($trigger, $pcmText, " +
+                    "pos=${currentPosition}ms/${currentDuration}ms), " +
+                    "re-attaching capture [${mediaDiagSummary()}]"
+            )
+            geckoController.sendCommand("resume_audio")
+            return
+        }
+        when (captureStallStep) {
+            1, 2, 3 -> {
+                if (now - lastCaptureActionTime < STALL_STEP_INTERVAL_MS) return
+                lastCaptureActionTime = now
+                when (captureStallStep) {
+                    1 -> {
+                        captureStallStep = 2
+                        Log.w("MainActivity", "★ Capture stall persists, resetBuffer + re-attach [${mediaDiagSummary()}]")
+                        playbackService?.resetBuffer("capture")
+                        geckoController.sendCommand("resume_audio")
+                    }
+                    2 -> {
+                        captureStallStep = 3
+                        if (now - lastWatchdogReloadTime >= WATCHDOG_RELOAD_COOLDOWN_MS) {
+                            lastWatchdogReloadTime = now
+                            Log.w("MainActivity", "★ Capture stall persists, reloading page [${mediaDiagSummary()}]")
+                            geckoController.reload()
+                        } else {
+                            Log.w("MainActivity", "★ Capture stall persists, reload skipped (cooldown), re-attaching")
+                            geckoController.sendCommand("resume_audio")
+                        }
+                    }
+                    else -> {
+                        // ステップ3（reload 段）後も到着がない → セッション再生成。
+                        // クールダウンで見送る場合も段は進め、以後は低頻度
+                        // リトライが引き継ぐ（既存ラダーの trySessionRecreate
+                        // の作法に合わせる）。
+                        captureStallStep = 4
+                        if (now - lastSessionRecreateTime >= SESSION_RECREATE_COOLDOWN_MS) {
+                            lastSessionRecreateTime = now
+                            Log.w("MainActivity", "★ Capture stall persists after reload, recreating Gecko session [${mediaDiagSummary()}]")
+                            playbackService?.resetBuffer("session")
+                            if (geckoController.recreateSession()) {
+                                sessionRecreatePendingTime = now
+                            } else {
+                                Log.w("MainActivity", "★ Capture-driven session recreate failed")
+                            }
+                        } else {
+                            Log.w("MainActivity", "★ Capture stall persists, session recreate skipped (cooldown), re-attaching")
+                            geckoController.sendCommand("resume_audio")
+                        }
+                    }
+                }
+            }
+            else -> {
+                // ★ 最終段到達後: 既存ラダー第2層と同様、エピソード開始から
+                //   上限の間は低頻度で再アタッチを試み続ける。
+                if (captureStallSince != 0L &&
+                    now - captureStallSince <= STALL_LONG_RETRY_MAX_MS &&
+                    now - lastCaptureActionTime >= STALL_LONG_RETRY_INTERVAL_MS
+                ) {
+                    lastCaptureActionTime = now
+                    Log.w("MainActivity", "★ Capture stall long retry, re-attaching capture [${mediaDiagSummary()}]")
+                    geckoController.sendCommand("resume_audio")
+                }
+            }
+        }
+    }
+
     // ★ オーディオフォーカス回復（AUDIOFOCUS_GAIN）時の再開。Service 側で
     //   「割り込み前に再生中だった」ことは確認済みで、ここではユーザーの
     //   再生意思（userWantsPlayback）が今も生きている場合だけ再開を再送する。
@@ -929,6 +1152,7 @@ class MainActivity : AppCompatActivity() {
     //   されなかった復旧段を回復後から新規に使えるようにする。
     private fun handleAudioFocusGained() {
         resetStallEpisode()
+        resetCaptureStallEpisode()
         if (!userWantsPlayback) {
             Log.i("MainActivity", "★ Audio focus gained, but user intent is pause; not resuming")
             return
@@ -3723,6 +3947,10 @@ class MainActivity : AppCompatActivity() {
                     pcmPacketCount += pcmBytes.size
                     isPlayingState = true
                     lastPcmTime = System.currentTimeMillis()
+                    // ★ 純粋なキャプチャ到着時計（キャプチャ到着監視用）。
+                    //   lastPcmTime と違い、Service のピーク通知や resetBuffer
+                    //   では進まないため、復旧動作自体に検知を曇らされない。
+                    lastCapturePcmTime = lastPcmTime
                     playbackService?.pushPcm(pcmBytes, baseSampleRate, inBitMode)
                 }
                 override fun onCodec(codec: String, rate: Int) {
