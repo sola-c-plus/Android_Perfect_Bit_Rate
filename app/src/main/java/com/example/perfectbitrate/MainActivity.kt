@@ -360,6 +360,21 @@ class MainActivity : AppCompatActivity() {
     private var lastProgressDurationMs = 0L          // 前回 progress の曲長（曲切替の検知用）
     private var lastPositionAdvanceTime = 0L         // 位置が最後に前進した時刻（0 = 未観測）
 
+    // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
+    //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
+    //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
+    //   2 回観測したための段。ページ内操作では届かない、セッション寿命に紐づく
+    //   捕捉経路の死を想定し、セッション自体を作り直す。
+    private val SESSION_RECREATE_DELAY_MS = 10000L     // ステップ 3 到達後、再生成段の判定まで待つ時間
+    private val SESSION_RECREATE_COOLDOWN_MS = 300000L // セッション再生成の最小間隔（5分）
+    private val RECREATE_PLAY_DELAY_MS = 5000L         // 再生成後、play を送るまでの最小待ち時間
+    private val RECREATE_FOLLOWUP_TIMEOUT_MS = 60000L  // 再生成フォローアップの打ち切り
+    private var stallStep3Since = 0L                   // ステップ 3（reload 段）に到達した時刻（再生成段の遅延判定の起点）
+    private var sessionRecreateDoneInEpisode = false   // このエピソードで再生成段を処理済みか（発火/見送り共通）
+    private var lastSessionRecreateTime = 0L           // 最後にセッション再生成を実施した時刻（クールダウン判定）
+    private var sessionRecreatePendingTime = 0L        // 再生成を実施し復帰フォローアップ中の時刻（0=フォローアップなし）
+    private var lastPageSignalTime = 0L                // content.js から通知が最後に届いた時刻（ページ生存判定用）
+
     // ★ 位置停滞検知の読み込み／開始直後ガード（#93 の誤発火対策）: YT Music は
     //   play() 直後から paused=false（再生中表示）になるが、メディアデータが
     //   届くまで currentTime が 0 のまま凍結する。ポーズ中向けのガードだけでは
@@ -388,21 +403,6 @@ class MainActivity : AppCompatActivity() {
     private val STARVATION_RELOAD_DELAY_MS = 120000L // データ枯渇中、エピソード開始から reload を遅らせる時間
     private val MEDIA_NETWORK_STATE_LOADING = 2      // networkState: LOADING（データ取得中）
     private var starvationReloadDeferLogged = false  // reload 見送りログを現在のエピソードで出したか
-
-    // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
-    //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
-    //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
-    //   2 回観測したための段。ページ内操作では届かない、セッション寿命に紐づく
-    //   捕捉経路の死を想定し、セッション自体を作り直す。
-    private val SESSION_RECREATE_DELAY_MS = 10000L     // ステップ 3 到達後、再生成段の判定まで待つ時間
-    private val SESSION_RECREATE_COOLDOWN_MS = 300000L // セッション再生成の最小間隔（5分）
-    private val RECREATE_PLAY_DELAY_MS = 5000L         // 再生成後、play を送るまでの最小待ち時間
-    private val RECREATE_FOLLOWUP_TIMEOUT_MS = 60000L  // 再生成フォローアップの打ち切り
-    private var stallStep3Since = 0L                   // ステップ 3（reload 段）に到達した時刻（再生成段の遅延判定の起点）
-    private var sessionRecreateDoneInEpisode = false   // このエピソードで再生成段を処理済みか（発火/見送り共通）
-    private var lastSessionRecreateTime = 0L           // 最後にセッション再生成を実施した時刻（クールダウン判定）
-    private var sessionRecreatePendingTime = 0L        // 再生成を実施し復帰フォローアップ中の時刻（0=フォローアップなし）
-    private var lastPageSignalTime = 0L                // content.js から通知が最後に届いた時刻（ページ生存判定用）
 
     // ★ ページ側メディア診断（progress 通知の診断情報）: 位置停滞がページ
     //   都合のポーズ / AudioContext サスペンド（原因A）か、メディアデータの
