@@ -345,6 +345,22 @@ class GeckoSessionController(
                     msg.optLong("mediaStallAgoMs", -1L)
                 )
             }
+            "visibilityProbe" -> {
+                // ★ ページ本体ワールドから読み戻した可視性スポーフの実測値
+                //   （content.js が wrappedJSObject 経由でページ側の実物を
+                //   読んだ値）。content.js 側で値が変化したときだけ送られて
+                //   くるため、ここでは受け取るたびにそのままログへ残す。
+                //   logcat のこの行が hidden=false / visibilityState=visible /
+                //   hasFocus=true なら、スポーフがページ側に届いている証拠に
+                //   なる（Listener へは上げず、診断ログに閉じる）。
+                val hidden = msg.optBoolean("hidden", true)
+                val visibilityState = msg.optString("visibilityState", "unknown")
+                val hasFocus = msg.opt("hasFocus")?.toString() ?: "absent"
+                Log.i(
+                    "GeckoController",
+                    "★ Visibility probe (page world): hidden=$hidden visibilityState=$visibilityState hasFocus=$hasFocus"
+                )
+            }
             "state" -> {
                 val isPlaying = msg.optBoolean("playing", true)
                 listener.onState(isPlaying)
