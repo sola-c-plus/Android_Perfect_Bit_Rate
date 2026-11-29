@@ -56,6 +56,18 @@ class GeckoSessionController(
     var canGoBack: Boolean = false
         private set
 
+    // ★ 直近の「カット系コマンド」（next / prev / seek）の送信時刻。
+    //   ページ宛コマンドは全て sendCommand / sendSeek を通るため、ここで
+    //   記録すればアプリ側のあらゆるユーザー操作（画面ボタン・通知・
+    //   メディアセッション・Vol ロックの音量キー曲送り・シーク）を
+    //   一箇所で捕捉できる。ウォッチドッグは resume_audio / play しか
+    //   送らないため、この記録がユーザー操作で汚染されることはない。
+    //   MainActivity の onFlush が、ページ由来 flush を「ユーザー操作に
+    //   伴う即カット」か「自動遷移（キューをドレイン）」か判別するのに使う。
+    @Volatile
+    var lastCutCommandAtMs: Long = 0L
+        private set
+
     fun canGoBack(): Boolean = canGoBack
 
     fun goBack(): Boolean {
@@ -231,6 +243,9 @@ class GeckoSessionController(
     }
 
     fun sendCommand(command: String) {
+        if (command == "next" || command == "prev") {
+            lastCutCommandAtMs = System.currentTimeMillis()
+        }
         try {
             activePort?.postMessage(JSONObject().apply { put("command", command) })
         } catch (e: Exception) {
@@ -239,6 +254,7 @@ class GeckoSessionController(
     }
 
     fun sendSeek(positionMs: Long) {
+        lastCutCommandAtMs = System.currentTimeMillis()
         try {
             activePort?.postMessage(JSONObject().apply {
                 put("command", "seek")

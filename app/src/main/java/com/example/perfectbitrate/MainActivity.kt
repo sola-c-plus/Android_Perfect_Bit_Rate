@@ -360,6 +360,25 @@ class MainActivity : AppCompatActivity() {
     private var lastProgressDurationMs = 0L          // 前回 progress の曲長（曲切替の検知用）
     private var lastPositionAdvanceTime = 0L         // 位置が最後に前進した時刻（0 = 未観測）
 
+    // ★ ページ由来 flush（Listener.onFlush）の呼び分け用定数・状態。
+    //   content.js は曲の遷移で loadstart / loadedmetadata / emptied の
+    //   3 イベントそれぞれに flush を送るため、1 回の遷移で flush が
+    //   バーストする（実機 logcat で約 0.5 秒に 4 回を観測）。従来は全て
+    //   素通しで resetBuffer がキューを捨てていたため、自動遷移のたびに
+    //   現行曲の尻尾（キュー残量 ≒1 秒強）が欠けていた。
+    //   対策として onFlush で 3 振り分けする:
+    //   (1) 直近にカット系コマンド（next/prev/seek、GeckoSessionController
+    //       .lastCutCommandAtMs）があればユーザー操作 → 従来どおり即カット。
+    //   (2) 直近に処理済みの flush があれば連発として間引く。
+    //   (3) それ以外（自動遷移）→ キューをドレインする resetBuffer。
+    //   CUT_WINDOW は「コマンド送信→ content.js の直接 flush → メディア
+    //   イベント flush 群」が届くまでの猶予。実測のバースト幅（0.5 秒）
+    //   に対して余裕を持たせた 2 秒で、その間に届いた最初の flush だけが
+    //   カットとして処理され、残りは (2) で間引かれる。
+    private val PAGE_FLUSH_CUT_WINDOW_MS = 2000L  // カット系コマンド直後とみなす窓
+    private val PAGE_FLUSH_DEBOUNCE_MS = 1000L    // flush 連発の間引き間隔
+    private var lastPageFlushHandledAtMs = 0L     // 最後に flush を処理（カット/ドレイン）した時刻
+
     // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
     //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
     //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
@@ -3541,7 +3560,30 @@ class MainActivity : AppCompatActivity() {
             geckoView = geckoView,
             listener = object : GeckoSessionController.Listener {
                 override fun onFlush() {
-                    playbackService?.resetBuffer("page")
+                    // ★ ページ由来 flush の振り分け（定数のコメント参照）:
+                    //   ユーザーのスキップ／シークに伴う flush は即カット、
+                    //   バーストの 2 発目以降は間引き、自動遷移の flush は
+                    //   キューをドレインして現行曲の尻尾を切らない。
+                    //   ウォッチドッグの reload 後に届く flush は、ストール
+                    //   の間にキューがほぼ枯れているため、ドレインでも
+                    //   実害はない（再生成時は resetBuffer("session") が
+                    //   別途キューを空にしている）。
+                    val now = System.currentTimeMillis()
+                    val cutAt = geckoController.lastCutCommandAtMs
+                    when {
+                        cutAt > lastPageFlushHandledAtMs &&
+                            now - cutAt <= PAGE_FLUSH_CUT_WINDOW_MS -> {
+                            lastPageFlushHandledAtMs = now
+                            playbackService?.resetBuffer("page")
+                        }
+                        now - lastPageFlushHandledAtMs < PAGE_FLUSH_DEBOUNCE_MS -> {
+                            // 連発の間引き: 処理済みの遷移に属する flush。
+                        }
+                        else -> {
+                            lastPageFlushHandledAtMs = now
+                            playbackService?.resetBuffer("page", drainQueue = true)
+                        }
+                    }
                 }
                 override fun onPcm(pcmBytes: ByteArray, inBitMode: String) {
                     pcmPacketCount += pcmBytes.size
