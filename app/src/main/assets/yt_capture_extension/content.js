@@ -22,6 +22,13 @@ let lastUserGestureAt = 0;
 //   みなして再生意思を落とす。操作が無い 'pause' は Gecko / OS 都合の強制ポーズ
 //   として意思を維持する（詳細は attachAudioPipeline の 'pause' リスナ参照）。
 const USER_GESTURE_PAUSE_WINDOW_MS = 500;
+// ★ メディア滞留イベントの記録（診断用）。要素の 'waiting' / 'stalled' は
+//   データ不足で再生が止まった瞬間に発火するため、位置停滞が「ページ都合の
+//   ポーズ / AudioContext サスペンド（原因A）」か「メディアデータの滞留
+//   （原因B）」かをアプリ側で切り分ける材料になる。progress 通知に載せて送る。
+let lastMediaStallEvent = "";
+let lastMediaStallAt = 0;
+let mediaStallEventCount = 0;
 let detectedStreamRate = 48000;
 let isWhiteThemeActive = false;
 
@@ -308,6 +315,16 @@ function attachAudioPipeline(mediaEl) {
             userWantsPlaying = false;
             postNativeMessage({ type: "state", playing: false, userWantsPlaying: userWantsPlaying });
         }, { passive: true });
+
+        // ★ 滞留イベントの記録（診断用）: 発火した種類と時刻を保持し、
+        //   progress 通知でアプリ側へ送る（宣言箇所のコメント参照）。
+        const onMediaStall = (evt) => {
+            lastMediaStallEvent = evt.type;
+            lastMediaStallAt = Date.now();
+            mediaStallEventCount++;
+        };
+        mediaEl.addEventListener('waiting', onMediaStall, { passive: true });
+        mediaEl.addEventListener('stalled', onMediaStall, { passive: true });
     }
 
     try {
@@ -495,7 +512,17 @@ function syncPlaybackProgress() {
             type: "progress",
             current: Math.floor(video.currentTime * 1000),
             duration: Math.floor(video.duration * 1000),
-            playing: !video.paused
+            playing: !video.paused,
+            // ★ 診断情報（位置停滞の原因切り分け用）: AudioContext の状態、
+            //   要素の readyState / networkState、直近の滞留イベント。
+            //   アプリ側は値の変化時だけログに残す（送信自体は既存の
+            //   progress と同じ1秒周期で、追加の通信は発生しない）。
+            audioCtxState: audioCtx ? audioCtx.state : "none",
+            readyState: video.readyState,
+            networkState: video.networkState,
+            mediaStallEvent: lastMediaStallEvent,
+            mediaStallAgoMs: lastMediaStallAt > 0 ? Date.now() - lastMediaStallAt : -1,
+            mediaStallCount: mediaStallEventCount
         });
     }
 }

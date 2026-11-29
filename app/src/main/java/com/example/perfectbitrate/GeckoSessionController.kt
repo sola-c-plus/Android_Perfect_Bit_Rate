@@ -23,6 +23,16 @@ class GeckoSessionController(
         fun onCodec(codec: String, rate: Int)
         fun onMetadata(title: String, artist: String, artworkUrl: String)
         fun onProgress(currentMs: Long, durationMs: Long, isPlaying: Boolean)
+        // ★ progress 通知に付随するページ側メディア診断（位置停滞の原因
+        //   切り分け用）。onProgress の直後に同じメッセージから呼ばれる。
+        //   mediaStallAgoMs は直近の waiting/stalled からの経過 ms（-1 = なし）。
+        fun onProgressDiag(
+            audioCtxState: String,
+            readyState: Int,
+            networkState: Int,
+            mediaStallEvent: String,
+            mediaStallAgoMs: Long
+        )
         fun onState(isPlaying: Boolean)
         fun onPlaybackIntent(wantsPlaying: Boolean)
         fun isDarkTheme(): Boolean
@@ -325,6 +335,15 @@ class GeckoSessionController(
                 val duration = msg.optLong("duration", 0L)
                 val isPlaying = msg.optBoolean("playing", false)
                 listener.onProgress(current, duration, isPlaying)
+                // ★ 診断情報（content.js が載せている場合のみ意味を持つ）。
+                //   欠落時は既定値で通知し、切り分け不能として扱えるようにする。
+                listener.onProgressDiag(
+                    msg.optString("audioCtxState", "unknown"),
+                    msg.optInt("readyState", -1),
+                    msg.optInt("networkState", -1),
+                    msg.optString("mediaStallEvent", ""),
+                    msg.optLong("mediaStallAgoMs", -1L)
+                )
             }
             "state" -> {
                 val isPlaying = msg.optBoolean("playing", true)
