@@ -10,6 +10,75 @@ try {
     window.addEventListener('pagehide', (e) => e.stopImmediatePropagation(), true);
 } catch(e) {}
 
+// ★ ページ本体ワールドへの可視性スポーフ（根本対策）。
+//   上のブロックは content script の分離ワールド（Xray）でしか効かず、
+//   ページ側スクリプトが読む document.hidden / visibilityState は実値の
+//   ままだった（イベントリスナだけは実ターゲットに付くため、一部は
+//   遮断できていた可能性がある）。YouTube Music 自身の JS が可視性を
+//   読んで再生を止める経路には届いていなかった、というのが従来の穴。
+//   ここでは Firefox の正攻法である window.wrappedJSObject 経由で
+//   実物の document / Document.prototype を書き換え、ページ側から
+//   見た値を hidden=false / visibilityState='visible' /
+//   hasFocus()=true にする。script 要素の差し込みはページの CSP で
+//   弾かれ得るため採らない（wrappedJSObject は CSP の対象外）。
+//   あわせてページ側で実際にどう見えているかを読み戻し、変化した
+//   ときだけ visibilityProbe としてネイティブへ送る。実機の logcat で
+//   「スポーフがページ側に届いているか」を判定するための材料。
+let lastVisibilityProbeSent = "";
+function applyPageWorldVisibilitySpoof() {
+    try {
+        const pageWindow = window.wrappedJSObject;
+        if (!pageWindow || !pageWindow.document) return;
+        const pageDocument = pageWindow.document;
+        Object.defineProperty(pageDocument, 'hidden', {
+            get: function() { return false; },
+            configurable: true
+        });
+        Object.defineProperty(pageDocument, 'visibilityState', {
+            get: function() { return 'visible'; },
+            configurable: true
+        });
+        if (pageWindow.Document && pageWindow.Document.prototype) {
+            pageWindow.Document.prototype.hasFocus = function() { return true; };
+        }
+        pageDocument.addEventListener('visibilitychange', (e) => e.stopImmediatePropagation(), true);
+        pageWindow.addEventListener('blur', (e) => e.stopImmediatePropagation(), true);
+        pageWindow.addEventListener('pagehide', (e) => e.stopImmediatePropagation(), true);
+    } catch(e) {}
+}
+
+function readPageWorldVisibility() {
+    try {
+        const pageWindow = window.wrappedJSObject;
+        if (!pageWindow || !pageWindow.document) return null;
+        const pageDocument = pageWindow.document;
+        return {
+            hidden: pageDocument.hidden,
+            visibilityState: pageDocument.visibilityState,
+            hasFocus: (typeof pageDocument.hasFocus === 'function') ? pageDocument.hasFocus() : null
+        };
+    } catch(e) {
+        return null;
+    }
+}
+
+function sendVisibilityProbe() {
+    if (!port) return;
+    const probe = readPageWorldVisibility();
+    if (!probe) return;
+    const key = probe.hidden + '|' + probe.visibilityState + '|' + probe.hasFocus;
+    if (key === lastVisibilityProbeSent) return;
+    lastVisibilityProbeSent = key;
+    postNativeMessage({
+        type: "visibilityProbe",
+        hidden: probe.hidden,
+        visibilityState: probe.visibilityState,
+        hasFocus: probe.hasFocus
+    });
+}
+applyPageWorldVisibilitySpoof();
+setInterval(sendVisibilityProbe, 5000);
+
 let port = null;
 let lastCodecName = "";
 let lastCodecSentAt = 0;
@@ -480,6 +549,10 @@ function connectNativePort() {
     try {
         port = browser.runtime.connectNative("browser");
         port.onMessage.addListener(handleNativeMessage);
+        // ★ 接続（再接続を含む）が済んだ時点で、ページ側ワールドの
+        //   可視性スポーフ実測値を一度送る（document_start 時点では
+        //   ポート未接続で送れないため、ここが初回送信の起点になる）。
+        sendVisibilityProbe();
         port.onDisconnect.addListener(() => {
             port = null;
             setTimeout(connectNativePort, 1000);
