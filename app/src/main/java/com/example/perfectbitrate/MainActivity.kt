@@ -360,6 +360,32 @@ class MainActivity : AppCompatActivity() {
     private var lastProgressDurationMs = 0L          // 前回 progress の曲長（曲切替の検知用）
     private var lastPositionAdvanceTime = 0L         // 位置が最後に前進した時刻（0 = 未観測）
 
+    // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
+    //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
+    //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
+    //   2 回観測したための段。ページ内操作では届かない、セッション寿命に紐づく
+    //   捕捉経路の死を想定し、セッション自体を作り直す。
+    private val SESSION_RECREATE_DELAY_MS = 10000L     // ステップ 3 到達後、再生成段の判定まで待つ時間
+    private val SESSION_RECREATE_COOLDOWN_MS = 300000L // セッション再生成の最小間隔（5分）
+    private val RECREATE_PLAY_DELAY_MS = 5000L         // 再生成後、play を送るまでの最小待ち時間
+    private val RECREATE_FOLLOWUP_TIMEOUT_MS = 60000L  // 再生成フォローアップの打ち切り
+    private var stallStep3Since = 0L                   // ステップ 3（reload 段）に到達した時刻（再生成段の遅延判定の起点）
+    private var sessionRecreateDoneInEpisode = false   // このエピソードで再生成段を処理済みか（発火/見送り共通）
+    private var lastSessionRecreateTime = 0L           // 最後にセッション再生成を実施した時刻（クールダウン判定）
+    private var sessionRecreatePendingTime = 0L        // 再生成を実施し復帰フォローアップ中の時刻（0=フォローアップなし）
+    private var lastPageSignalTime = 0L                // content.js から通知が最後に届いた時刻（ページ生存判定用）
+
+    // ★ ページ側メディア診断（progress 通知の診断情報）: 位置停滞がページ
+    //   都合のポーズ / AudioContext サスペンド（原因A）か、メディアデータの
+    //   滞留（原因B）かを logcat で切り分けるために保持する。onProgressDiag
+    //   で更新され、変化時のログとストール検知ログでのみ使う（表示には使わない）。
+    private var lastAudioCtxState = "unknown"          // AudioContext.state（"none" = 未生成）
+    private var lastMediaReadyState = -1               // video.readyState（-1 = 未観測）
+    private var lastMediaNetworkState = -1             // video.networkState（-1 = 未観測）
+    private var lastMediaStallEvent = ""               // 直近の滞留イベント（waiting / stalled、"" = なし）
+    private var lastMediaStallAgoMs = -1L              // そのイベントからの経過 ms（-1 = なし）
+    private var lastMediaDiagSummary = ""              // 変化時ログの重複抑制用
+
     // ★ キャプチャ到着監視（第3の検知系統）: ページは正常に再生していて
     //   位置も進んでいるのに、キャプチャ（content.js の Web Audio →
     //   PCM 転送）からだけ音が届かない型のストールを捕捉する。実機で
@@ -393,32 +419,6 @@ class MainActivity : AppCompatActivity() {
     private var captureStallStep = 0                 // 0=正常, 1=再アタッチ済, 2=resetBuffer+再アタッチ済, 3=reload 済, 4=再生成段到達（以後は低頻度リトライ）
     private var captureStallSince = 0L               // キャプチャストールのエピソード開始時刻
     private var lastCaptureActionTime = 0L           // 最後にキャプチャ復旧ステップを実行した時刻
-
-    // ★ 最終段: GeckoSession 再生成（ステップ 3 でも PCM が戻らない場合のみ）。
-    //   実機で「通知系（progress/meta/flush）は生きているのに PCM だけ全途絶し、
-    //   スキップでもページ reload でも直らず、アプリ再起動でのみ復活する」事象を
-    //   2 回観測したための段。ページ内操作では届かない、セッション寿命に紐づく
-    //   捕捉経路の死を想定し、セッション自体を作り直す。
-    private val SESSION_RECREATE_DELAY_MS = 10000L     // ステップ 3 到達後、再生成段の判定まで待つ時間
-    private val SESSION_RECREATE_COOLDOWN_MS = 300000L // セッション再生成の最小間隔（5分）
-    private val RECREATE_PLAY_DELAY_MS = 5000L         // 再生成後、play を送るまでの最小待ち時間
-    private val RECREATE_FOLLOWUP_TIMEOUT_MS = 60000L  // 再生成フォローアップの打ち切り
-    private var stallStep3Since = 0L                   // ステップ 3（reload 段）に到達した時刻（再生成段の遅延判定の起点）
-    private var sessionRecreateDoneInEpisode = false   // このエピソードで再生成段を処理済みか（発火/見送り共通）
-    private var lastSessionRecreateTime = 0L           // 最後にセッション再生成を実施した時刻（クールダウン判定）
-    private var sessionRecreatePendingTime = 0L        // 再生成を実施し復帰フォローアップ中の時刻（0=フォローアップなし）
-    private var lastPageSignalTime = 0L                // content.js から通知が最後に届いた時刻（ページ生存判定用）
-
-    // ★ ページ側メディア診断（progress 通知の診断情報）: 位置停滞がページ
-    //   都合のポーズ / AudioContext サスペンド（原因A）か、メディアデータの
-    //   滞留（原因B）かを logcat で切り分けるために保持する。onProgressDiag
-    //   で更新され、変化時のログとストール検知ログでのみ使う（表示には使わない）。
-    private var lastAudioCtxState = "unknown"          // AudioContext.state（"none" = 未生成）
-    private var lastMediaReadyState = -1               // video.readyState（-1 = 未観測）
-    private var lastMediaNetworkState = -1             // video.networkState（-1 = 未観測）
-    private var lastMediaStallEvent = ""               // 直近の滞留イベント（waiting / stalled、"" = なし）
-    private var lastMediaStallAgoMs = -1L              // そのイベントからの経過 ms（-1 = なし）
-    private var lastMediaDiagSummary = ""              // 変化時ログの重複抑制用
 
     // ★ ユーザーの再生意思: ウォッチドッグ全体の発火条件はこちらを主軸にする。
     //   isPlayingState はページ要素の paused で毎秒上書きされ、Gecko 側都合の
@@ -714,14 +714,14 @@ class MainActivity : AppCompatActivity() {
     //   PCM が途絶している」ことなので、メディア要素が paused に倒れる型の
     //   ストールでも全段が届く。逆に、意図的な一時停止中（再生意思なし）は
     //   絶対に発火しない。
+    //   これとは別に (3) キャプチャ到着監視（checkCaptureStall）が、位置が
+    //   進んでいるのにキャプチャから PCM が届かない型を、純粋な到着時計
+    //   （lastCapturePcmTime）で独立に監視し、専用の段階復旧を持つ。
     //   PCM が復帰するか再生意思がなくなればエピソードはリセットされ、reload は
     //   60 秒に 1 回まで、セッション再生成は 5 分に 1 回までしか行わない。
     //   検知は2系統ある: (1) PCM 途絶（従来）、(2) 位置停滞（noteProgressPosition /
     //   isPositionStalled）。(2) は PCM が流れ続ける型（無音 PCM / メディア
     //   データ滞留）を捕捉するためのもので、発火後は同じ段階復旧に合流する。
-    //   これとは別に (3) キャプチャ到着監視（checkCaptureStall）が、位置が
-    //   進んでいるのにキャプチャから PCM が届かない型を、純粋な到着時計
-    //   （lastCapturePcmTime）で独立に監視し、専用の段階復旧を持つ。
     private fun checkPlaybackStall(now: Long) {
         if (currentPlaybackMode != PlaybackMode.YT_MUSIC) {
             // ★ Local モードでは Gecko 向け復旧段は動かさない（仕様書 §3.3）。
