@@ -26,12 +26,23 @@ class GeckoSessionController(
         // ★ progress 通知に付随するページ側メディア診断（位置停滞の原因
         //   切り分け用）。onProgress の直後に同じメッセージから呼ばれる。
         //   mediaStallAgoMs は直近の waiting/stalled からの経過 ms（-1 = なし）。
+        //   audioProcessGapMs は content.js の onaudioprocess が最後に
+        //   発火してからの経過 ms（-1 = 未発火）。PCM 途絶時にキャプチャ
+        //   グラフが生きているかを切り分けるための値。
+        //   audioCtxTimeMs は AudioContext.currentTime の進行（ms、-1 =
+        //   未生成）。apGap と併せて「グラフの時計自体が止まった」のか
+        //   「コールバックだけが止まった」のかを分離する。
+        //   destTrackState は宛先ストリーム先頭トラックの状態
+        //   （"live" / "ended"、muted 時は "/muted" 付き、"none" = なし）。
         fun onProgressDiag(
             audioCtxState: String,
             readyState: Int,
             networkState: Int,
             mediaStallEvent: String,
-            mediaStallAgoMs: Long
+            mediaStallAgoMs: Long,
+            audioProcessGapMs: Long,
+            audioCtxTimeMs: Long,
+            destTrackState: String
         )
         fun onState(isPlaying: Boolean)
         fun onPlaybackIntent(wantsPlaying: Boolean)
@@ -358,7 +369,10 @@ class GeckoSessionController(
                     msg.optInt("readyState", -1),
                     msg.optInt("networkState", -1),
                     msg.optString("mediaStallEvent", ""),
-                    msg.optLong("mediaStallAgoMs", -1L)
+                    msg.optLong("mediaStallAgoMs", -1L),
+                    msg.optLong("audioProcessGapMs", -1L),
+                    msg.optLong("audioCtxTimeMs", -1L),
+                    msg.optString("destTrackState", "none")
                 )
             }
             "visibilityProbe" -> {

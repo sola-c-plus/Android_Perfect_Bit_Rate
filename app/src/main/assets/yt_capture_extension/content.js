@@ -29,6 +29,11 @@ const USER_GESTURE_PAUSE_WINDOW_MS = 500;
 let lastMediaStallEvent = "";
 let lastMediaStallAt = 0;
 let mediaStallEventCount = 0;
+// ★ onaudioprocess の最終発火時刻（診断用）。PCM 到着が止まったとき、
+//   グラフ自体はまだ呼ばれているのか（コールバックは来るのに PCM が
+//   届かない）、グラフごと止まっているのかをアプリ側で切り分ける
+//   材料になる。progress 通知に経過 ms で載せる。
+let lastAudioProcessAt = 0;
 let detectedStreamRate = 48000;
 let isWhiteThemeActive = false;
 
@@ -347,7 +352,21 @@ function attachAudioPipeline(mediaEl) {
         if (!processor || processor.context !== ctx) {
             processor = ctx.createScriptProcessor(4096, 2, 2);
             processor.onaudioprocess = function(e) {
-                if (mediaEl.paused || mediaEl.ended) return;
+                // ★ 発火そのものを記録する。paused / ended の早期 return
+                //   より前に置き、「コールバックが呼ばれているか」だけを
+                //   純粋に測れるようにする（診断用、lastAudioProcessAt）。
+                lastAudioProcessAt = Date.now();
+                // ★ paused / ended の判定は、プロセッサ生成時にクロージャで
+                //   掴んだ mediaEl ではなく、現在の要素（currentMediaElement）
+                //   で行う。ページはデータ枯渇からの回復時などに media 要素を
+                //   作り替えることがあるが、このプロセッサは作り替えられず
+                //   生き残るため、捕捉した古い要素（切り離されて paused の
+                //   まま）を見続けると、コールバック自体は発火し続けている
+                //   のに毎回ここで早期 return し、PCM が二度と送られなく
+                //   なる（2026-11-30 実機ログで特定）。currentMediaElement
+                //   が無い場合のみクロージャの要素にフォールバックする。
+                const liveEl = currentMediaElement || mediaEl;
+                if (liveEl.paused || liveEl.ended) return;
                 if (!userWantsPlaying) {
                     userWantsPlaying = true;
                     postNativeMessage({ type: "state", playing: true, userWantsPlaying: userWantsPlaying });
@@ -381,6 +400,13 @@ function attachAudioPipeline(mediaEl) {
 
         if (!virtualDest || virtualDest.context !== ctx) {
             virtualDest = ctx.createMediaStreamDestination();
+
+            // ★ かつてここに「消費者のいない宛先ストリームでは Gecko が
+            //   グラフを引くのを止める」仮説の検証として MediaRecorder の
+            //   消費者を常駐させる実験があったが、2026-11-30 の実機ログで
+            //   傍受停止中も ctxT は進み続け dst も live のままだったため
+            //   仮説は否定され、実験は撤去した。真の原因は onaudioprocess
+            //   が捕捉した古い要素を見ていたこと（前コミットで修正）。
         }
 
         try { sourceNode.disconnect(); } catch(e) {}
@@ -508,6 +534,19 @@ function postNativeMessage(data) {
 function syncPlaybackProgress() {
     const video = currentMediaElement || document.querySelector('video');
     if (video && !isNaN(video.duration) && video.duration > 0) {
+        // ★ 宛先ストリーム（virtualDest）の先頭オーディオトラックの状態
+        //   （診断用）。PCM 途絶時に「宛先トラックが ended / muted に
+        //   なっていないか」をアプリ側で読めるようにする。宛先未生成や
+        //   トラック無しは "none"。
+        let destTrackState = "none";
+        try {
+            if (virtualDest && virtualDest.stream) {
+                const tracks = virtualDest.stream.getAudioTracks();
+                if (tracks && tracks.length > 0) {
+                    destTrackState = tracks[0].readyState + (tracks[0].muted ? "/muted" : "");
+                }
+            }
+        } catch(e) {}
         postNativeMessage({
             type: "progress",
             current: Math.floor(video.currentTime * 1000),
@@ -522,6 +561,15 @@ function syncPlaybackProgress() {
             networkState: video.networkState,
             mediaStallEvent: lastMediaStallEvent,
             mediaStallAgoMs: lastMediaStallAt > 0 ? Date.now() - lastMediaStallAt : -1,
+            // ★ onaudioprocess が最後に発火してからの経過 ms（-1 = 未発火）。
+            //   PCM 途絶時にキャプチャグラフが生きているかの切り分け用。
+            audioProcessGapMs: lastAudioProcessAt ? (Date.now() - lastAudioProcessAt) : -1,
+            // ★ AudioContext.currentTime の進行（ms、-1 = 未生成）。
+            //   apGap と併せて「グラフの時計自体が止まった」のか
+            //   「コールバックだけが止まった」のかを分離するための値。
+            audioCtxTimeMs: audioCtx ? Math.round(audioCtx.currentTime * 1000) : -1,
+            // ★ 宛先トラックの状態（上の destTrackState）。
+            destTrackState: destTrackState,
             mediaStallCount: mediaStallEventCount
         });
     }
