@@ -40,9 +40,6 @@ let isWhiteThemeActive = false;
 let audioCtx = null;
 let processor = null;
 let virtualDest = null;
-// ★ 実験用: 宛先ストリームの消費者（MediaRecorder）。詳細は
-//   attachAudioPipeline 内の実験ブロック参照。
-let destRecorder = null;
 let currentMediaElement = null;
 
 let cachedBuffer = null;
@@ -359,7 +356,17 @@ function attachAudioPipeline(mediaEl) {
                 //   より前に置き、「コールバックが呼ばれているか」だけを
                 //   純粋に測れるようにする（診断用、lastAudioProcessAt）。
                 lastAudioProcessAt = Date.now();
-                if (mediaEl.paused || mediaEl.ended) return;
+                // ★ paused / ended の判定は、プロセッサ生成時にクロージャで
+                //   掴んだ mediaEl ではなく、現在の要素（currentMediaElement）
+                //   で行う。ページはデータ枯渇からの回復時などに media 要素を
+                //   作り替えることがあるが、このプロセッサは作り替えられず
+                //   生き残るため、捕捉した古い要素（切り離されて paused の
+                //   まま）を見続けると、コールバック自体は発火し続けている
+                //   のに毎回ここで早期 return し、PCM が二度と送られなく
+                //   なる（2026-11-30 実機ログで特定）。currentMediaElement
+                //   が無い場合のみクロージャの要素にフォールバックする。
+                const liveEl = currentMediaElement || mediaEl;
+                if (liveEl.paused || liveEl.ended) return;
                 if (!userWantsPlaying) {
                     userWantsPlaying = true;
                     postNativeMessage({ type: "state", playing: true, userWantsPlaying: userWantsPlaying });
@@ -394,32 +401,12 @@ function attachAudioPipeline(mediaEl) {
         if (!virtualDest || virtualDest.context !== ctx) {
             virtualDest = ctx.createMediaStreamDestination();
 
-            // ★ 実験（診断目的）: 宛先ストリームに能動的な消費者
-            //   （MediaRecorder）を常駐させる。消費者のいない
-            //   MediaStreamDestination では、データ枯渇→回復のサイクル
-            //   の後に Gecko がキャプチャグラフを引くのを止めてしまい、
-            //   onaudioprocess が二度と発火しなくなるのではないか、
-            //   という仮説の検証。録音データは ondataavailable で
-            //   即座に破棄し、保持・蓄積・送信は一切しない。
-            //   実験で効果が確認できなければ、このブロックごと撤去する。
-            try {
-                if (destRecorder) {
-                    try { destRecorder.stop(); } catch(e) {}
-                    destRecorder = null;
-                }
-                if (typeof MediaRecorder !== 'undefined') {
-                    destRecorder = new MediaRecorder(virtualDest.stream);
-                    destRecorder.ondataavailable = function(e) {
-                        // チャンクは破棄するだけ（消費者として引くのが目的）。
-                    };
-                    destRecorder.start(1000);
-                    console.log("[BitPerfect] Dest consumer: recording");
-                } else {
-                    console.log("[BitPerfect] Dest consumer unavailable: MediaRecorder undefined");
-                }
-            } catch(e) {
-                console.log("[BitPerfect] Dest consumer unavailable: " + e);
-            }
+            // ★ かつてここに「消費者のいない宛先ストリームでは Gecko が
+            //   グラフを引くのを止める」仮説の検証として MediaRecorder の
+            //   消費者を常駐させる実験があったが、2026-11-30 の実機ログで
+            //   傍受停止中も ctxT は進み続け dst も live のままだったため
+            //   仮説は否定され、実験は撤去した。真の原因は onaudioprocess
+            //   が捕捉した古い要素を見ていたこと（前コミットで修正）。
         }
 
         try { sourceNode.disconnect(); } catch(e) {}
