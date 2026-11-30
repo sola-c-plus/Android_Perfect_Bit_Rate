@@ -1,6 +1,8 @@
 package com.example.perfectbitrate
 
 import android.app.Activity
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import org.json.JSONObject
@@ -11,6 +13,7 @@ import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
+import java.util.concurrent.atomic.AtomicBoolean
 
 class GeckoSessionController(
     private val activity: Activity,
@@ -47,6 +50,10 @@ class GeckoSessionController(
         //   本クラスのインスタンス間で共有し、プロセス内では最大1回だけ create() する。
         //   Runtime には終了 API が無い前提のため、onDestroy でも破棄しない。
         private var sharedRuntime: GeckoRuntime? = null
+
+        // ★ ensureBuiltIn の決着を待つ上限。これを超えたら拡張なしで初期読み込みへ進む
+        //   （installExtensionAndLoad のタイムアウトフォールバック用）。
+        private const val EXTENSION_INSTALL_TIMEOUT_MS = 8_000L
     }
 
     private lateinit var geckoSession: GeckoSession
@@ -191,27 +198,62 @@ class GeckoSessionController(
 
     // ★ WebExtension をインストールし、デリゲート登録後に YouTube Music へ遷移する。
     //   セッション側の setMessageDelegate はセッション毎に必要なため、再生成時も必ず通る。
+    //   ★ 初期読み込みを ensureBuiltIn の成否に人質に取らせないための防御を含む:
+    //     GeckoResult が成功/失敗どちらのコールバックも呼ばれないまま宙に浮くと、
+    //     ランタイムは起動するのにページだけが永遠に読み込まれない（実機で発生）。
+    //     そのため「読み込みは1回だけ」を保証するガードをこの呼び出し毎に用意し、
+    //     成功（null 含む）・失敗・タイムアウトの全経路から読み込みへ進める。
+    //     ガードとタイマーは呼び出し毎に作るため、セッション再生成時も新セッションの
+    //     初期読み込みは従来どおり1回だけ行われる。
     private fun installExtensionAndLoad() {
         val runtime = geckoRuntime ?: return
 
         val extensionLocation = "resource://android/assets/yt_capture_extension/"
         val extensionId = "yt_capture@example.com"
 
+        val initialLoadGuard = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+
+        // ★ 初期ページを1回だけ読み込む。最初にここを通った経路がタイマーを解除し、
+        //   後から決着した経路（遅れて戻った成功コールバック等）は読み込みを繰り返さない。
+        //   タイマー Runnable 本体はこの関数の後で作るため、受け口だけ先に宣言しておく。
+        var extensionInstallTimeout: Runnable? = null
+        fun loadInitialPageOnce() {
+            if (!initialLoadGuard.compareAndSet(false, true)) return
+            extensionInstallTimeout?.let { mainHandler.removeCallbacks(it) }
+            activity.runOnUiThread {
+                geckoSession.loadUri("https://music.youtube.com")
+            }
+        }
+
+        // ★ タイムアウトフォールバック: 制限時間内に ensureBuiltIn が決着しなければ、
+        //   拡張なしで先にページを読み込む（名前付き Runnable にし、決着側から解除できるようにする）。
+        val timeoutRunnable = Runnable {
+            Log.w("GeckoController", "★ Extension install timeout, loading page without waiting")
+            loadInitialPageOnce()
+        }
+        extensionInstallTimeout = timeoutRunnable
+        mainHandler.postDelayed(timeoutRunnable, EXTENSION_INSTALL_TIMEOUT_MS)
+
         runtime.webExtensionController
             .ensureBuiltIn(extensionLocation, extensionId)
             .accept({ extension ->
                 if (extension != null) {
+                    Log.i("GeckoController", "★ Extension install settled (ensureBuiltIn success)")
                     activity.runOnUiThread {
                         extension.setMessageDelegate(messageDelegate, "browser")
                         geckoSession.webExtensionController.setMessageDelegate(extension, messageDelegate, "browser")
-                        geckoSession.loadUri("https://music.youtube.com")
+                        loadInitialPageOnce()
                     }
+                } else {
+                    // ★ 従来はここで無言のまま読み込みもされず真っ黒画面になっていた。
+                    //   拡張が無い状態でもページ自体は読み込む（捕捉は働かないが画面は出る）。
+                    Log.w("GeckoController", "★ Extension install settled with null extension, loading page anyway")
+                    loadInitialPageOnce()
                 }
             }, { e ->
                 Log.e("GeckoController", "WebExtension error", e)
-                activity.runOnUiThread {
-                    geckoSession.loadUri("https://music.youtube.com")
-                }
+                loadInitialPageOnce()
             })
     }
 
