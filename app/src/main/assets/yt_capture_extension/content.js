@@ -40,6 +40,9 @@ let isWhiteThemeActive = false;
 let audioCtx = null;
 let processor = null;
 let virtualDest = null;
+// ★ 実験用: 宛先ストリームの消費者（MediaRecorder）。詳細は
+//   attachAudioPipeline 内の実験ブロック参照。
+let destRecorder = null;
 let currentMediaElement = null;
 
 let cachedBuffer = null;
@@ -390,6 +393,33 @@ function attachAudioPipeline(mediaEl) {
 
         if (!virtualDest || virtualDest.context !== ctx) {
             virtualDest = ctx.createMediaStreamDestination();
+
+            // ★ 実験（診断目的）: 宛先ストリームに能動的な消費者
+            //   （MediaRecorder）を常駐させる。消費者のいない
+            //   MediaStreamDestination では、データ枯渇→回復のサイクル
+            //   の後に Gecko がキャプチャグラフを引くのを止めてしまい、
+            //   onaudioprocess が二度と発火しなくなるのではないか、
+            //   という仮説の検証。録音データは ondataavailable で
+            //   即座に破棄し、保持・蓄積・送信は一切しない。
+            //   実験で効果が確認できなければ、このブロックごと撤去する。
+            try {
+                if (destRecorder) {
+                    try { destRecorder.stop(); } catch(e) {}
+                    destRecorder = null;
+                }
+                if (typeof MediaRecorder !== 'undefined') {
+                    destRecorder = new MediaRecorder(virtualDest.stream);
+                    destRecorder.ondataavailable = function(e) {
+                        // チャンクは破棄するだけ（消費者として引くのが目的）。
+                    };
+                    destRecorder.start(1000);
+                    console.log("[BitPerfect] Dest consumer: recording");
+                } else {
+                    console.log("[BitPerfect] Dest consumer unavailable: MediaRecorder undefined");
+                }
+            } catch(e) {
+                console.log("[BitPerfect] Dest consumer unavailable: " + e);
+            }
         }
 
         try { sourceNode.disconnect(); } catch(e) {}
@@ -517,6 +547,19 @@ function postNativeMessage(data) {
 function syncPlaybackProgress() {
     const video = currentMediaElement || document.querySelector('video');
     if (video && !isNaN(video.duration) && video.duration > 0) {
+        // ★ 宛先ストリーム（virtualDest）の先頭オーディオトラックの状態
+        //   （診断用）。PCM 途絶時に「宛先トラックが ended / muted に
+        //   なっていないか」をアプリ側で読めるようにする。宛先未生成や
+        //   トラック無しは "none"。
+        let destTrackState = "none";
+        try {
+            if (virtualDest && virtualDest.stream) {
+                const tracks = virtualDest.stream.getAudioTracks();
+                if (tracks && tracks.length > 0) {
+                    destTrackState = tracks[0].readyState + (tracks[0].muted ? "/muted" : "");
+                }
+            }
+        } catch(e) {}
         postNativeMessage({
             type: "progress",
             current: Math.floor(video.currentTime * 1000),
@@ -534,6 +577,12 @@ function syncPlaybackProgress() {
             // ★ onaudioprocess が最後に発火してからの経過 ms（-1 = 未発火）。
             //   PCM 途絶時にキャプチャグラフが生きているかの切り分け用。
             audioProcessGapMs: lastAudioProcessAt ? (Date.now() - lastAudioProcessAt) : -1,
+            // ★ AudioContext.currentTime の進行（ms、-1 = 未生成）。
+            //   apGap と併せて「グラフの時計自体が止まった」のか
+            //   「コールバックだけが止まった」のかを分離するための値。
+            audioCtxTimeMs: audioCtx ? Math.round(audioCtx.currentTime * 1000) : -1,
+            // ★ 宛先トラックの状態（上の destTrackState）。
+            destTrackState: destTrackState,
             mediaStallCount: mediaStallEventCount
         });
     }

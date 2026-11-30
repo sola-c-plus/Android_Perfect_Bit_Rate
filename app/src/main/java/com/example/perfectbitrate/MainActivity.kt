@@ -433,6 +433,8 @@ class MainActivity : AppCompatActivity() {
     private var lastMediaStallEvent = ""               // 直近の滞留イベント（waiting / stalled、"" = なし）
     private var lastMediaStallAgoMs = -1L              // そのイベントからの経過 ms（-1 = なし）
     private var lastAudioProcessGapMs = -1L            // onaudioprocess 最終発火からの経過 ms（-1 = 未観測）
+    private var lastAudioCtxTimeMs = -1L               // AudioContext.currentTime の進行 ms（-1 = 未観測）。apGap と併せて時計停止かコールバック停止かを分離
+    private var lastDestTrackState = "none"            // 宛先ストリーム先頭トラックの状態（"live" / "ended"、"/muted" 付き、"none" = なし）
     private var lastMediaDiagSummary = ""              // 変化時ログの重複抑制用
 
     // ★ キャプチャ到着監視（第3の検知系統）: ページは正常に再生していて
@@ -848,7 +850,9 @@ class MainActivity : AppCompatActivity() {
         "audioCtx=$lastAudioCtxState readyState=$lastMediaReadyState " +
             "networkState=$lastMediaNetworkState " +
             "stallEvent=${lastMediaStallEvent.ifEmpty { "-" }}(${lastMediaStallAgoMs}ms ago) " +
-            "apGap=${if (lastAudioProcessGapMs >= 0) "${lastAudioProcessGapMs}ms" else "n/a"}"
+            "apGap=${if (lastAudioProcessGapMs >= 0) "${lastAudioProcessGapMs}ms" else "n/a"} " +
+            "ctxT=${if (lastAudioCtxTimeMs >= 0) String.format(java.util.Locale.US, "%.1f", lastAudioCtxTimeMs / 1000.0) + "s" else "n/a"} " +
+            "dst=$lastDestTrackState"
 
     // ★ PCM ストール・ウォッチドッグ: ユーザーが再生を望んでいるのに PCM が途絶
     //   していたら、resume_audio → play → ページ reload → GeckoSession 再生成の
@@ -4056,7 +4060,9 @@ class MainActivity : AppCompatActivity() {
                     networkState: Int,
                     mediaStallEvent: String,
                     mediaStallAgoMs: Long,
-                    audioProcessGapMs: Long
+                    audioProcessGapMs: Long,
+                    audioCtxTimeMs: Long,
+                    destTrackState: String
                 ) {
                     // ★ ページ側メディア診断の記録（位置停滞の原因切り分け用）。
                     //   表示には使わず、変化時のログとストール検知ログでのみ使う。
@@ -4069,6 +4075,8 @@ class MainActivity : AppCompatActivity() {
                     lastMediaStallEvent = mediaStallEvent
                     lastMediaStallAgoMs = mediaStallAgoMs
                     lastAudioProcessGapMs = audioProcessGapMs
+                    lastAudioCtxTimeMs = audioCtxTimeMs
+                    lastDestTrackState = destTrackState
                     val summary = "$audioCtxState/$readyState/$networkState/$mediaStallEvent"
                     if (summary != lastMediaDiagSummary) {
                         lastMediaDiagSummary = summary
