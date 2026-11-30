@@ -29,6 +29,11 @@ const USER_GESTURE_PAUSE_WINDOW_MS = 500;
 let lastMediaStallEvent = "";
 let lastMediaStallAt = 0;
 let mediaStallEventCount = 0;
+// ★ onaudioprocess の最終発火時刻（診断用）。PCM 到着が止まったとき、
+//   グラフ自体はまだ呼ばれているのか（コールバックは来るのに PCM が
+//   届かない）、グラフごと止まっているのかをアプリ側で切り分ける
+//   材料になる。progress 通知に経過 ms で載せる。
+let lastAudioProcessAt = 0;
 let detectedStreamRate = 48000;
 let isWhiteThemeActive = false;
 
@@ -347,6 +352,10 @@ function attachAudioPipeline(mediaEl) {
         if (!processor || processor.context !== ctx) {
             processor = ctx.createScriptProcessor(4096, 2, 2);
             processor.onaudioprocess = function(e) {
+                // ★ 発火そのものを記録する。paused / ended の早期 return
+                //   より前に置き、「コールバックが呼ばれているか」だけを
+                //   純粋に測れるようにする（診断用、lastAudioProcessAt）。
+                lastAudioProcessAt = Date.now();
                 if (mediaEl.paused || mediaEl.ended) return;
                 if (!userWantsPlaying) {
                     userWantsPlaying = true;
@@ -522,6 +531,9 @@ function syncPlaybackProgress() {
             networkState: video.networkState,
             mediaStallEvent: lastMediaStallEvent,
             mediaStallAgoMs: lastMediaStallAt > 0 ? Date.now() - lastMediaStallAt : -1,
+            // ★ onaudioprocess が最後に発火してからの経過 ms（-1 = 未発火）。
+            //   PCM 途絶時にキャプチャグラフが生きているかの切り分け用。
+            audioProcessGapMs: lastAudioProcessAt ? (Date.now() - lastAudioProcessAt) : -1,
             mediaStallCount: mediaStallEventCount
         });
     }

@@ -432,6 +432,7 @@ class MainActivity : AppCompatActivity() {
     private var lastMediaNetworkState = -1             // video.networkState（-1 = 未観測）
     private var lastMediaStallEvent = ""               // 直近の滞留イベント（waiting / stalled、"" = なし）
     private var lastMediaStallAgoMs = -1L              // そのイベントからの経過 ms（-1 = なし）
+    private var lastAudioProcessGapMs = -1L            // onaudioprocess 最終発火からの経過 ms（-1 = 未観測）
     private var lastMediaDiagSummary = ""              // 変化時ログの重複抑制用
 
     // ★ キャプチャ到着監視（第3の検知系統）: ページは正常に再生していて
@@ -462,6 +463,16 @@ class MainActivity : AppCompatActivity() {
     private val CAPTURE_STALL_THRESHOLD_MS = 4000L   // 位置が進んでいるのに PCM がこの時間届かなければキャプチャストール
     private val CAPTURE_POSITION_RECENCY_MS = 3000L  // 位置の前進がこの時間以内ならページは再生中とみなす
     private val CAPTURE_SUSPENDED_SIGNATURE_MS = 2000L // suspended 署名がこの時間続けばキャプチャストールと判定（診断値の古さによる瞬間的な誤発火を避ける）
+    // ★ ステップ3（reload 段）からセッション再生成へ進むまでの猶予。
+    //   reload したページが再生と PCM 到着を再開するには通常のステップ
+    //   間隔（5秒）では足りないことが実機で確認できており（2026-11-30:
+    //   reload の約5秒後に再生成へ進み、回復途中のページごとホームへ
+    //   戻された）、短いと再生成が早発火する。再生成はホームへ戻され
+    //   キューを失う最終手段なので、本当に待ってから進める。猶予は
+    //   ステップ3の実行時刻（lastCaptureActionTime）から測る。reload
+    //   自体がクールダウンで見送られた場合も、ページが生き返る余地は
+    //   同じだけあるため同じ猶予を適用する（待つこと自体は正しい）。
+    private val CAPTURE_RELOAD_RECOVERY_GRACE_MS = 25000L
     private var lastCapturePcmTime = 0L              // Gecko キャプチャの PCM が最後に届いた時刻（0 = 未到着）
     private var captureSuspendedSince = 0L           // suspended 署名を最初に観測した時刻（0 = 未観測）
     private var captureStallStep = 0                 // 0=正常, 1=再アタッチ済, 2=resetBuffer+再アタッチ済, 3=reload 済, 4=再生成段到達（以後は低頻度リトライ）
@@ -836,7 +847,8 @@ class MainActivity : AppCompatActivity() {
     private fun mediaDiagSummary(): String =
         "audioCtx=$lastAudioCtxState readyState=$lastMediaReadyState " +
             "networkState=$lastMediaNetworkState " +
-            "stallEvent=${lastMediaStallEvent.ifEmpty { "-" }}(${lastMediaStallAgoMs}ms ago)"
+            "stallEvent=${lastMediaStallEvent.ifEmpty { "-" }}(${lastMediaStallAgoMs}ms ago) " +
+            "apGap=${if (lastAudioProcessGapMs >= 0) "${lastAudioProcessGapMs}ms" else "n/a"}"
 
     // ★ PCM ストール・ウォッチドッグ: ユーザーが再生を望んでいるのに PCM が途絶
     //   していたら、resume_audio → play → ページ reload → GeckoSession 再生成の
@@ -884,9 +896,20 @@ class MainActivity : AppCompatActivity() {
         checkCaptureStall(now)
         val pcmGap = if (lastPcmTime == 0L) 0L else now - lastPcmTime
         val pcmStalled = lastPcmTime != 0L && pcmGap > STALL_THRESHOLD_MS
+        // ★ キャプチャ到着監視のエピソード中（captureStallStep != 0）は
+        //   PCM 復旧の担当をそちらに一本化し、こちらの従来ラダーは PCM
+        //   トリガーでは動かない。両系統は reload / セッション再生成の
+        //   クールダウンを共有しており、従来ラダーも同じ PCM 途絶を
+        //   根拠に resume_audio / play を送り続けると、コマンドの二重
+        //   発火とクールダウンの奪い合いになってキャプチャ側の段階
+        //   復旧を邪魔する（2026-11-30 の実機ログで並行発火を確認）。
+        //   そのため PCM トリガーだけを実効フラグで落とす。位置停滞
+        //   トリガー（positionStalled）はキャプチャ側の担当外なので
+        //   従来どおり常時有効に保つ。
+        val pcmStalledForLegacy = pcmStalled && captureStallStep == 0
         val positionStalled = isPositionStalled(now)
         if (!positionStalled) notePositionStallSuppression(now)
-        if (!pcmStalled && !positionStalled) {
+        if (!pcmStalledForLegacy && !positionStalled) {
             resetStallEpisode()
             return
         }
@@ -895,7 +918,7 @@ class MainActivity : AppCompatActivity() {
             stallRecoveryStep = 1
             stallEpisodeStartTime = now
             lastStallActionTime = now
-            if (pcmStalled) {
+            if (pcmStalledForLegacy) {
                 Log.w("MainActivity", "★ PCM stall detected (${pcmGap}ms), sending resume_audio [${mediaDiagSummary()}]")
             } else {
                 Log.w("MainActivity", "★ Position stall detected (pos=${currentPosition}ms/${currentDuration}ms, no advance for ${now - lastPositionAdvanceTime}ms, pcmGap=${pcmGap}ms), sending resume_audio [${mediaDiagSummary()}]")
@@ -1086,7 +1109,16 @@ class MainActivity : AppCompatActivity() {
         }
         when (captureStallStep) {
             1, 2, 3 -> {
-                if (now - lastCaptureActionTime < STALL_STEP_INTERVAL_MS) return
+                // ★ 次段までの間隔はステップ依存にする。ステップ3
+                //   （reload 段）を打った後だけは
+                //   CAPTURE_RELOAD_RECOVERY_GRACE_MS まで広げ、reload の
+                //   効果（再生再開と PCM 到着の再開）が現れるのを待って
+                //   からセッション再生成へ進む（定数側コメント参照）。
+                //   ステップ1・2 は従来どおり STALL_STEP_INTERVAL_MS。
+                val stepIntervalMs =
+                    if (captureStallStep == 3) CAPTURE_RELOAD_RECOVERY_GRACE_MS
+                    else STALL_STEP_INTERVAL_MS
+                if (now - lastCaptureActionTime < stepIntervalMs) return
                 lastCaptureActionTime = now
                 when (captureStallStep) {
                     1 -> {
@@ -4023,7 +4055,8 @@ class MainActivity : AppCompatActivity() {
                     readyState: Int,
                     networkState: Int,
                     mediaStallEvent: String,
-                    mediaStallAgoMs: Long
+                    mediaStallAgoMs: Long,
+                    audioProcessGapMs: Long
                 ) {
                     // ★ ページ側メディア診断の記録（位置停滞の原因切り分け用）。
                     //   表示には使わず、変化時のログとストール検知ログでのみ使う。
@@ -4035,6 +4068,7 @@ class MainActivity : AppCompatActivity() {
                     lastMediaNetworkState = networkState
                     lastMediaStallEvent = mediaStallEvent
                     lastMediaStallAgoMs = mediaStallAgoMs
+                    lastAudioProcessGapMs = audioProcessGapMs
                     val summary = "$audioCtxState/$readyState/$networkState/$mediaStallEvent"
                     if (summary != lastMediaDiagSummary) {
                         lastMediaDiagSummary = summary

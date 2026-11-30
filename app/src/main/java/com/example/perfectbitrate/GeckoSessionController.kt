@@ -26,12 +26,16 @@ class GeckoSessionController(
         // ★ progress 通知に付随するページ側メディア診断（位置停滞の原因
         //   切り分け用）。onProgress の直後に同じメッセージから呼ばれる。
         //   mediaStallAgoMs は直近の waiting/stalled からの経過 ms（-1 = なし）。
+        //   audioProcessGapMs は content.js の onaudioprocess が最後に
+        //   発火してからの経過 ms（-1 = 未発火）。PCM 途絶時にキャプチャ
+        //   グラフが生きているかを切り分けるための値。
         fun onProgressDiag(
             audioCtxState: String,
             readyState: Int,
             networkState: Int,
             mediaStallEvent: String,
-            mediaStallAgoMs: Long
+            mediaStallAgoMs: Long,
+            audioProcessGapMs: Long
         )
         fun onState(isPlaying: Boolean)
         fun onPlaybackIntent(wantsPlaying: Boolean)
@@ -358,7 +362,8 @@ class GeckoSessionController(
                     msg.optInt("readyState", -1),
                     msg.optInt("networkState", -1),
                     msg.optString("mediaStallEvent", ""),
-                    msg.optLong("mediaStallAgoMs", -1L)
+                    msg.optLong("mediaStallAgoMs", -1L),
+                    msg.optLong("audioProcessGapMs", -1L)
                 )
             }
             "visibilityProbe" -> {
