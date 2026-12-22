@@ -78,6 +78,20 @@ class BitPerfectPlaybackService : Service() {
     var actualBitMode = "16bit"
         private set
 
+    // ★ SRC 診断用の実績値: doInit のミキサー交渉で実際に採用された
+    //   mixerBehavior。"BIT_PERFECT"（SRC・音量処理なし）/ "DEFAULT"
+    //   （ミキサー経由で SRC が入り得る）/ "NONE"（本体・BT・API<34 等で
+    //   ミキサー属性を設定していない）。actualMixerForced は
+    //   supportedMixers に無く強制要求で通った場合 true。
+    //   actualMixerRateHz は設定したミキサーのレート（NONE 時は 0）。
+    //   診断・表示専用で、交渉の試行順序や音声経路には影響しない。
+    @Volatile var actualMixerBehavior = "NONE"
+        private set
+    @Volatile var actualMixerForced = false
+        private set
+    @Volatile var actualMixerRateHz = 0
+        private set
+
     // ★ ユーザーが選択した本来の設定倍率 (Direct Source ON でも絶対に破壊せず保持)
     var upsampleFactor = 1
         set(value) {
@@ -387,6 +401,9 @@ class BitPerfectPlaybackService : Service() {
         val effectiveSampleRate: Int,
         val effectiveFactor: Int,
         val actualBitMode: String,
+        val actualMixerBehavior: String,
+        val actualMixerForced: Boolean,
+        val actualMixerRateHz: Int,
         val isDirectSource: Boolean,
         val isPlaying: Boolean,
         val title: String,
@@ -403,6 +420,9 @@ class BitPerfectPlaybackService : Service() {
             effectiveSampleRate = effectiveSampleRate,
             effectiveFactor = effectiveFactor,
             actualBitMode = actualBitMode,
+            actualMixerBehavior = actualMixerBehavior,
+            actualMixerForced = actualMixerForced,
+            actualMixerRateHz = actualMixerRateHz,
             isDirectSource = isDirectSource,
             isPlaying = isCurrentlyPlaying,
             title = currentTitle,
@@ -1872,6 +1892,10 @@ class BitPerfectPlaybackService : Service() {
 
                 var finalEncoding = AudioFormat.ENCODING_PCM_16BIT
                 var lockSuccess = false
+                // ★ SRC 診断: 採用されたミキサー動作の記録（成功時に
+                //   actualMixer* へ確定する。試行順序は従来どおり）。
+                var adoptedMixerBehavior = "NONE"
+                var adoptedMixerForced = false
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && isUsbDevice(targetDevice)) {
                     val supportedMixers = try {
@@ -1912,6 +1936,8 @@ class BitPerfectPlaybackService : Service() {
                                     lastConfiguredMixerDevice = targetDevice
                                     finalEncoding = bpMatch.format.encoding
                                     lockSuccess = true
+                                    adoptedMixerBehavior = "BIT_PERFECT"
+                                    adoptedMixerForced = false
                                     break
                                 }
                             } catch (e: Exception) {}
@@ -1932,6 +1958,11 @@ class BitPerfectPlaybackService : Service() {
                                         lastConfiguredMixerDevice = targetDevice
                                         finalEncoding = defMatch.format.encoding
                                         lockSuccess = true
+                                        adoptedMixerBehavior =
+                                            if (defMatch.mixerBehavior ==
+                                                AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
+                                            ) "BIT_PERFECT" else "DEFAULT"
+                                        adoptedMixerForced = false
                                         break
                                     }
                                 } catch (e: Exception) {}
@@ -1956,6 +1987,8 @@ class BitPerfectPlaybackService : Service() {
                                     lastConfiguredMixerDevice = targetDevice
                                     finalEncoding = tryEnc
                                     lockSuccess = true
+                                    adoptedMixerBehavior = "BIT_PERFECT"
+                                    adoptedMixerForced = true
                                     break
                                 }
                             } catch (e: Exception) {}
@@ -1979,6 +2012,8 @@ class BitPerfectPlaybackService : Service() {
                                     lastConfiguredMixerDevice = targetDevice
                                     finalEncoding = tryEnc
                                     lockSuccess = true
+                                    adoptedMixerBehavior = "DEFAULT"
+                                    adoptedMixerForced = true
                                     break
                                 }
                             } catch (e: Exception) {}
@@ -2085,6 +2120,8 @@ class BitPerfectPlaybackService : Service() {
                         // いた経路の劣化であり、無音よりは良い）。
                         clearPreviousMixerAttributes()
                         lockSuccess = false
+                        adoptedMixerBehavior = "NONE"
+                        adoptedMixerForced = false
                         Log.w(
                             "BitPerfect",
                             "★ AudioTrack creation failed at ${candidateRates[index - 1]}Hz, " +
@@ -2137,10 +2174,20 @@ class BitPerfectPlaybackService : Service() {
                     }
                     // ★ Phase 4: 交渉結果は実績値にだけ記録する。要求値には書き戻さない。
                     actualBitMode = actualModeStr
+                    actualMixerBehavior = adoptedMixerBehavior
+                    actualMixerForced = adoptedMixerForced
+                    actualMixerRateHz = if (adoptedMixerBehavior == "NONE") 0 else actualTargetRate
                     onActualBitModeChanged?.invoke(actualModeStr)
                     notifyPlaybackStateChanged()
 
-                    Log.i("BitPerfect", "★ AudioTrack Ready: ${actualTargetRate}Hz ($actualModeStr) -> ${targetDevice?.productName ?: "Default"} (Lock: $lockSuccess)")
+                    Log.i(
+                        "BitPerfect",
+                        "★ AudioTrack Ready: ${actualTargetRate}Hz ($actualModeStr) -> " +
+                            "${targetDevice?.productName ?: "Default"} (Lock: $lockSuccess, " +
+                            "Mixer: $adoptedMixerBehavior" +
+                            (if (adoptedMixerForced) "(forced)" else "") +
+                            (if (adoptedMixerBehavior != "NONE") "@${actualTargetRate}Hz" else "") + ")"
+                    )
                 }
             } finally {
                 audioLock.unlock()

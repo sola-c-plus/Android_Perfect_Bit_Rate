@@ -557,6 +557,11 @@ function syncPlaybackProgress() {
             //   アプリ側は値の変化時だけログに残す（送信自体は既存の
             //   progress と同じ1秒周期で、追加の通信は発生しない）。
             audioCtxState: audioCtx ? audioCtx.state : "none",
+            // ★ AudioContext の実サンプルレート（診断用、0 = 未生成）。
+            //   sampleRate 未指定で生成しているため端末既定になる。
+            //   AAC 44.1k 等、ソースと違うレートならブラウザ内で
+            //   SRC 済みの PCM を受け取っている証拠になる。
+            audioCtxSampleRate: audioCtx ? audioCtx.sampleRate : 0,
             readyState: video.readyState,
             networkState: video.networkState,
             mediaStallEvent: lastMediaStallEvent,
