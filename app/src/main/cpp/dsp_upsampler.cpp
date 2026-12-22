@@ -642,7 +642,10 @@ size_t DspUpsampler::process(
                 dst32[i * 2 + 1] = static_cast<int32_t>(r >= 0.0f ? (r * 2147483647.0f) : (r * 2147483648.0f));
             }
         } else if (outBytesPerSample == 3) {
-            const double scale = 8388607.0;
+            // 入力正規化 (/8388608 相当: S32 左詰め24bit /2147483648) の逆変換。
+            // 8388607 だと振幅がフルスケールの半分を超える範囲で1LSBずれて恒等変換にならない。
+            // +1.0 は round(8388608) をクランプで 8388607 に落とす。
+            const double scale = 8388608.0;
             for (size_t i = 0; i < numInFrames; ++i) {
                 int32_t intL = static_cast<int32_t>(std::clamp(std::round(static_cast<double>(tempInL_[i]) * scale), -8388608.0, 8388607.0));
                 int32_t intR = static_cast<int32_t>(std::clamp(std::round(static_cast<double>(tempInR_[i]) * scale), -8388608.0, 8388607.0));
@@ -657,7 +660,9 @@ size_t DspUpsampler::process(
                 dst[base + 5] = (intR >> 16) & 0xFF;
             }
         } else {
-            const double scale = 32767.0;
+            // 入力正規化 (/32768) の逆変換。32767 だと原音32767→32766 のように
+            // 振幅がフルスケールの半分を超える範囲で1LSBずれて恒等変換にならない。+1.0 はクランプで32767。
+            const double scale = 32768.0;
             for (size_t i = 0; i < numInFrames; ++i) {
                 int32_t intL = static_cast<int32_t>(std::clamp(std::round(static_cast<double>(tempInL_[i]) * scale), -32768.0, 32767.0));
                 int32_t intR = static_cast<int32_t>(std::clamp(std::round(static_cast<double>(tempInR_[i]) * scale), -32768.0, 32767.0));
