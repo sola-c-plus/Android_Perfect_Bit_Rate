@@ -1904,6 +1904,14 @@ class BitPerfectPlaybackService : Service() {
                         emptyList<AudioMixerAttributes>()
                     }
 
+                    // ★ 対応一覧の診断ログ: BIT_PERFECT が一覧に無い端末では
+                    //   強制要求で通るかが分岐点になるため、中身を残す。
+                    Log.i("BitPerfect", "★ Supported mixers for ${targetDevice!!.productName}: " +
+                        supportedMixers.joinToString(", ") {
+                            "${it.format.sampleRate}Hz/enc${it.format.encoding}/" +
+                            if (it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT) "BP" else "DEF"
+                        }.ifEmpty { "(empty)" })
+
                     val preferredEncList = when (bitMode) {
                         "32bit" -> listOf(
                             AudioFormat.ENCODING_PCM_32BIT,
@@ -1944,7 +1952,33 @@ class BitPerfectPlaybackService : Service() {
                         }
                     }
 
-                    // 2. 96k等で BIT_PERFECT が未定義の場合、supportedMixers の DEFAULT 動作を探索
+                    // 2. supportedMixers に無くても、DAC に対して targetRate の BIT_PERFECT を要求
+                    if (!lockSuccess) {
+                        for (tryEnc in preferredEncList) {
+                            val forcedBp = AudioMixerAttributes.Builder(
+                                AudioFormat.Builder()
+                                    .setSampleRate(actualTargetRate)
+                                    .setEncoding(tryEnc)
+                                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                    .build()
+                            ).setMixerBehavior(AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT).build()
+
+                            try {
+                                val ok = audioManager.setPreferredMixerAttributes(mediaAttr, targetDevice!!, forcedBp)
+                                if (ok) {
+                                    lastConfiguredMixerDevice = targetDevice
+                                    finalEncoding = tryEnc
+                                    lockSuccess = true
+                                    adoptedMixerBehavior = "BIT_PERFECT"
+                                    adoptedMixerForced = true
+                                    break
+                                }
+                            } catch (e: Exception) {}
+                        }
+                    }
+
+                    // 3. 強制 BIT_PERFECT も通らない場合のみ、supportedMixers の DEFAULT を探索
+                    //    （従来はここが2段目で、DEFAULT を掴んで強制BPに到達しなかった）
                     if (!lockSuccess) {
                         for (tryEnc in preferredEncList) {
                             val defMatch = supportedMixers.firstOrNull {
@@ -1967,31 +2001,6 @@ class BitPerfectPlaybackService : Service() {
                                     }
                                 } catch (e: Exception) {}
                             }
-                        }
-                    }
-
-                    // 3. supportedMixers に無くても、DAC に対して targetRate の BIT_PERFECT を要求
-                    if (!lockSuccess) {
-                        for (tryEnc in preferredEncList) {
-                            val forcedBp = AudioMixerAttributes.Builder(
-                                AudioFormat.Builder()
-                                    .setSampleRate(actualTargetRate)
-                                    .setEncoding(tryEnc)
-                                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                                    .build()
-                            ).setMixerBehavior(AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT).build()
-
-                            try {
-                                val ok = audioManager.setPreferredMixerAttributes(mediaAttr, targetDevice!!, forcedBp)
-                                if (ok) {
-                                    lastConfiguredMixerDevice = targetDevice
-                                    finalEncoding = tryEnc
-                                    lockSuccess = true
-                                    adoptedMixerBehavior = "BIT_PERFECT"
-                                    adoptedMixerForced = true
-                                    break
-                                }
-                            } catch (e: Exception) {}
                         }
                     }
 
