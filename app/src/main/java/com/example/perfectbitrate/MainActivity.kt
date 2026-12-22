@@ -435,6 +435,7 @@ class MainActivity : AppCompatActivity() {
     private var lastAudioProcessGapMs = -1L            // onaudioprocess 最終発火からの経過 ms（-1 = 未観測）
     private var lastAudioCtxTimeMs = -1L               // AudioContext.currentTime の進行 ms（-1 = 未観測）。apGap と併せて時計停止かコールバック停止かを分離
     private var lastDestTrackState = "none"            // 宛先ストリーム先頭トラックの状態（"live" / "ended"、"/muted" 付き、"none" = なし）
+    private var lastAudioCtxSampleRate = 0             // AudioContext の実サンプルレート（0 = 未観測）。ソースと違えばブラウザ内 SRC の証拠
     private var lastMediaDiagSummary = ""              // 変化時ログの重複抑制用
 
     // ★ キャプチャ到着監視（第3の検知系統）: ページは正常に再生していて
@@ -852,7 +853,8 @@ class MainActivity : AppCompatActivity() {
             "stallEvent=${lastMediaStallEvent.ifEmpty { "-" }}(${lastMediaStallAgoMs}ms ago) " +
             "apGap=${if (lastAudioProcessGapMs >= 0) "${lastAudioProcessGapMs}ms" else "n/a"} " +
             "ctxT=${if (lastAudioCtxTimeMs >= 0) String.format(java.util.Locale.US, "%.1f", lastAudioCtxTimeMs / 1000.0) + "s" else "n/a"} " +
-            "dst=$lastDestTrackState"
+            "dst=$lastDestTrackState " +
+            "ctxRate=${if (lastAudioCtxSampleRate > 0) "${lastAudioCtxSampleRate}Hz" else "n/a"}"
 
     // ★ PCM ストール・ウォッチドッグ: ユーザーが再生を望んでいるのに PCM が途絶
     //   していたら、resume_audio → play → ページ reload → GeckoSession 再生成の
@@ -4062,7 +4064,8 @@ class MainActivity : AppCompatActivity() {
                     mediaStallAgoMs: Long,
                     audioProcessGapMs: Long,
                     audioCtxTimeMs: Long,
-                    destTrackState: String
+                    destTrackState: String,
+                    audioCtxSampleRate: Int
                 ) {
                     // ★ ページ側メディア診断の記録（位置停滞の原因切り分け用）。
                     //   表示には使わず、変化時のログとストール検知ログでのみ使う。
@@ -4077,14 +4080,16 @@ class MainActivity : AppCompatActivity() {
                     lastAudioProcessGapMs = audioProcessGapMs
                     lastAudioCtxTimeMs = audioCtxTimeMs
                     lastDestTrackState = destTrackState
-                    val summary = "$audioCtxState/$readyState/$networkState/$mediaStallEvent"
+                    lastAudioCtxSampleRate = audioCtxSampleRate
+                    val summary = "$audioCtxState/$readyState/$networkState/$mediaStallEvent/$audioCtxSampleRate"
                     if (summary != lastMediaDiagSummary) {
                         lastMediaDiagSummary = summary
                         Log.i(
                             "MainActivity",
                             "★ Media diag changed: audioCtx=$audioCtxState readyState=$readyState " +
                                 "networkState=$networkState " +
-                                "stallEvent=${mediaStallEvent.ifEmpty { "-" }}(${mediaStallAgoMs}ms ago)"
+                                "stallEvent=${mediaStallEvent.ifEmpty { "-" }}(${mediaStallAgoMs}ms ago) " +
+                                "ctxRate=${if (audioCtxSampleRate > 0) "${audioCtxSampleRate}Hz" else "n/a"}"
                         )
                     }
                 }
@@ -5829,6 +5834,12 @@ class MainActivity : AppCompatActivity() {
             badgeDirect.setTextColor(Color.LTGRAY)
             textCodec.text = currentCodec.uppercase()
         }
+        // ★ SRC 診断表示（YT のみ）: ブラウザ側 AudioContext の実レートを
+        //   コーデック表示へ小さく併記する。ソース表示レートと違えば
+        //   ブラウザ内 SRC が起きている。Local では出さない。
+        if (currentPlaybackMode == PlaybackMode.YT_MUSIC && lastAudioCtxSampleRate > 0) {
+            textCodec.text = "${textCodec.text} ctx" + String.format(java.util.Locale.US, "%.1fk", lastAudioCtxSampleRate / 1000.0)
+        }
         textDacName.text = outputDeviceName
 
         // ★ Phase 4: ステータス表示は実績値（スナップショット）を読む。
@@ -5842,7 +5853,16 @@ class MainActivity : AppCompatActivity() {
 
         val effectiveRate = stateSnapshot?.effectiveSampleRate ?: (baseSampleRate * activeFactor)
         val rateStr = String.format(java.util.Locale.US, "%.1f", effectiveRate / 1000.0)
-        textRateBits.text = "$rateStr kHz / $bitLabel"
+        // ★ SRC 診断表示: 採用されたミキサー動作を小さく併記する。
+        //   [BP] = BIT_PERFECT（SRC なし）、[DEF] = DEFAULT（ミキサー経由、
+        //   SRC が入り得る）、末尾 "!" は supportedMixers に無く強制要求で
+        //   通ったもの。NONE（本体/BT/API<34）は従来表示のまま。
+        val mixerTag = when (stateSnapshot?.actualMixerBehavior) {
+            "BIT_PERFECT" -> if (stateSnapshot.actualMixerForced) " [BP!]" else " [BP]"
+            "DEFAULT" -> if (stateSnapshot.actualMixerForced) " [DEF!]" else " [DEF]"
+            else -> ""
+        }
+        textRateBits.text = "$rateStr kHz / $bitLabel$mixerTag"
         
         // 転送量 (MB) をクリーンに表示
         textTransfer.text = String.format(java.util.Locale.US, "%.1f MB", mb)

@@ -34,6 +34,9 @@ class GeckoSessionController(
         //   「コールバックだけが止まった」のかを分離する。
         //   destTrackState は宛先ストリーム先頭トラックの状態
         //   （"live" / "ended"、muted 時は "/muted" 付き、"none" = なし）。
+        //   audioCtxSampleRate は AudioContext の実サンプルレート
+        //   （0 = 未生成）。ソースレートと違う場合はブラウザ内 SRC の
+        //   有無を切り分ける診断値。
         fun onProgressDiag(
             audioCtxState: String,
             readyState: Int,
@@ -42,7 +45,8 @@ class GeckoSessionController(
             mediaStallAgoMs: Long,
             audioProcessGapMs: Long,
             audioCtxTimeMs: Long,
-            destTrackState: String
+            destTrackState: String,
+            audioCtxSampleRate: Int
         )
         fun onState(isPlaying: Boolean)
         fun onPlaybackIntent(wantsPlaying: Boolean)
@@ -372,7 +376,8 @@ class GeckoSessionController(
                     msg.optLong("mediaStallAgoMs", -1L),
                     msg.optLong("audioProcessGapMs", -1L),
                     msg.optLong("audioCtxTimeMs", -1L),
-                    msg.optString("destTrackState", "none")
+                    msg.optString("destTrackState", "none"),
+                    msg.optInt("audioCtxSampleRate", 0)
                 )
             }
             "visibilityProbe" -> {
